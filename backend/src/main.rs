@@ -239,6 +239,8 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
         "Starting Artifact Keeper"
     );
 
+    install_vault_transit_signing();
+
     // Install the Prometheus recorder before anything records a metric.
     // `db::create_pool` counts failed initial connect attempts in
     // `ak_db_pool_connection_failures_total{stage="startup"}`; with the
@@ -1975,6 +1977,33 @@ fn run_db_migrate_subcommand_if_requested() {
     let args: Vec<String> = std::env::args().collect();
     if db_migrate::requested(&args) {
         std::process::exit(db_migrate::main(&args));
+    }
+}
+
+/// `vault_transit` signing keys sign through Vault Transit
+/// (`SIGNING_VAULT_*`). Installed before any `SigningService` is built, so
+/// every one shares a single Vault token. A bad configuration does not stop
+/// startup: Vault keys then answer 503 (fail closed) and local keys keep
+/// working.
+fn install_vault_transit_signing() {
+    use artifact_keeper_backend::config::SigningVaultConfig;
+    use artifact_keeper_backend::services::signing_backend::{
+        install_vault_transit, VaultTransitBackend,
+    };
+    let backend = SigningVaultConfig::from_env().and_then(|cfg| {
+        cfg.map(|cfg| VaultTransitBackend::from_config(&cfg))
+            .transpose()
+    });
+    match backend {
+        Ok(Some(backend)) => {
+            tracing::info!(vault = ?backend, "Vault Transit signing configured");
+            install_vault_transit(backend);
+        }
+        Ok(None) => {}
+        Err(e) => tracing::error!(
+            error = %e,
+            "Vault Transit signing is misconfigured; vault_transit keys will answer 503"
+        ),
     }
 }
 

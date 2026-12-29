@@ -7943,7 +7943,7 @@ mod tests {
             fingerprint: None,
             key_id: None,
             public_key_pem: String::new(),
-            private_key_enc: Vec::new(),
+            private_key_enc: Some(Vec::new()),
             algorithm: "rsa2048".to_string(),
             uid_name: None,
             uid_email: None,
@@ -7953,6 +7953,9 @@ mod tests {
             created_by: None,
             rotated_from: None,
             last_used_at: None,
+            provider: crate::models::signing_key::PROVIDER_LOCAL.to_string(),
+            kms_uri: None,
+            kms_key_version: None,
         }
     }
 

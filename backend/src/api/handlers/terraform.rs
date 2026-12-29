@@ -8150,7 +8150,7 @@ mod origin_registry_tests {
             fingerprint: fingerprint.map(str::to_string),
             key_id: key_id.map(str::to_string),
             public_key_pem: "PUBLIC".to_string(),
-            private_key_enc: b"never-served-private-material".to_vec(),
+            private_key_enc: Some(b"never-served-private-material".to_vec()),
             algorithm: "rsa2048".to_string(),
             uid_name: None,
             uid_email: None,
@@ -8160,6 +8160,9 @@ mod origin_registry_tests {
             created_by: None,
             rotated_from: None,
             last_used_at: None,
+            provider: crate::models::signing_key::PROVIDER_LOCAL.to_string(),
+            kms_uri: None,
+            kms_key_version: None,
         }
     }
 

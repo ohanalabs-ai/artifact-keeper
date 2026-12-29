@@ -2941,7 +2941,7 @@ async fn repodata_json_sig(
         .await
         .map_err(|e| {
             (
-                StatusCode::INTERNAL_SERVER_ERROR,
+                crate::api::handlers::signing::signing_failure_status(&e),
                 format!("Signing error: {}", e),
             )
                 .into_response()

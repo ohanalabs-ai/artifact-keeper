@@ -160,6 +160,70 @@ fn env_parse<T: std::str::FromStr>(key: &str, default: T) -> T {
         .unwrap_or(default)
 }
 
+/// Where `vault_transit` signing keys are signed: HashiCorp
+/// Vault's Transit engine, reached with Kubernetes auth. Environment only, and
+/// no secrets: the credential is the pod's projected ServiceAccount token.
+///
+/// | Variable | Default |
+/// |---|---|
+/// | `SIGNING_VAULT_ADDR` | unset: Vault signing off, `vault_transit` keys answer 503 |
+/// | `SIGNING_VAULT_K8S_ROLE` | required with `SIGNING_VAULT_ADDR` |
+/// | `SIGNING_VAULT_TRANSIT_MOUNT` | `transit` |
+/// | `SIGNING_VAULT_K8S_AUTH_MOUNT` | `kubernetes` |
+/// | `SIGNING_VAULT_K8S_TOKEN_PATH` | `/var/run/secrets/kubernetes.io/serviceaccount/token` |
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SigningVaultConfig {
+    pub addr: String,
+    pub k8s_role: String,
+    pub transit_mount: String,
+    pub k8s_auth_mount: String,
+    pub k8s_token_path: String,
+}
+
+/// Default Transit mount (`SIGNING_VAULT_TRANSIT_MOUNT`).
+pub const DEFAULT_SIGNING_VAULT_TRANSIT_MOUNT: &str = "transit";
+/// Default Kubernetes auth mount (`SIGNING_VAULT_K8S_AUTH_MOUNT`).
+pub const DEFAULT_SIGNING_VAULT_K8S_AUTH_MOUNT: &str = "kubernetes";
+/// Default projected ServiceAccount token (`SIGNING_VAULT_K8S_TOKEN_PATH`).
+pub const DEFAULT_SIGNING_VAULT_K8S_TOKEN_PATH: &str =
+    "/var/run/secrets/kubernetes.io/serviceaccount/token";
+
+impl SigningVaultConfig {
+    /// Read the `SIGNING_VAULT_*` variables. `Ok(None)` when
+    /// `SIGNING_VAULT_ADDR` is unset or blank; an error when it is set
+    /// without `SIGNING_VAULT_K8S_ROLE`.
+    pub fn from_env() -> Result<Option<Self>> {
+        Self::from_lookup(|k| env::var(k).ok())
+    }
+
+    /// [`Self::from_env`] over any variable lookup. Pure.
+    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Option<Self>> {
+        let get = |k: &str| {
+            get(k)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+        let Some(addr) = get("SIGNING_VAULT_ADDR") else {
+            return Ok(None);
+        };
+        let k8s_role = get("SIGNING_VAULT_K8S_ROLE").ok_or_else(|| {
+            AppError::Config(
+                "SIGNING_VAULT_K8S_ROLE must be set when SIGNING_VAULT_ADDR is".to_string(),
+            )
+        })?;
+        Ok(Some(Self {
+            addr,
+            k8s_role,
+            transit_mount: get("SIGNING_VAULT_TRANSIT_MOUNT")
+                .unwrap_or_else(|| DEFAULT_SIGNING_VAULT_TRANSIT_MOUNT.to_string()),
+            k8s_auth_mount: get("SIGNING_VAULT_K8S_AUTH_MOUNT")
+                .unwrap_or_else(|| DEFAULT_SIGNING_VAULT_K8S_AUTH_MOUNT.to_string()),
+            k8s_token_path: get("SIGNING_VAULT_K8S_TOKEN_PATH")
+                .unwrap_or_else(|| DEFAULT_SIGNING_VAULT_K8S_TOKEN_PATH.to_string()),
+        }))
+    }
+}
+
 /// Default lifetime of a presigned download URL, in seconds.
 const DEFAULT_PRESIGNED_DOWNLOAD_EXPIRY_SECS: u64 = 300;
 

@@ -16,8 +16,12 @@ pub struct SigningKey {
     pub fingerprint: Option<String>,
     pub key_id: Option<String>,
     pub public_key_pem: String,
+    /// The private key, encrypted with the app secret. `None` exactly when
+    /// the key is held by a KMS (`provider = 'vault_transit'`): the table's
+    /// `signing_keys_provider_material_check` keeps every `local` row holding
+    /// one (migration 509).
     #[serde(skip_serializing)]
-    pub private_key_enc: Vec<u8>,
+    pub private_key_enc: Option<Vec<u8>>,
     pub algorithm: String,
     pub uid_name: Option<String>,
     pub uid_email: Option<String>,
@@ -27,9 +31,28 @@ pub struct SigningKey {
     pub created_by: Option<Uuid>,
     pub rotated_from: Option<Uuid>,
     pub last_used_at: Option<DateTime<Utc>>,
+    /// Where the private key is held: [`PROVIDER_LOCAL`] or
+    /// [`PROVIDER_VAULT_TRANSIT`] (migration 509).
+    pub provider: String,
+    /// `hashivault://<transit key>` for a `vault_transit` key.
+    pub kms_uri: Option<String>,
+    /// The Transit key version every signature of this row is pinned to. One
+    /// row per Transit key version.
+    pub kms_key_version: Option<i32>,
 }
 
+/// `signing_keys.provider` of a key whose private half is `private_key_enc`.
+pub const PROVIDER_LOCAL: &str = "local";
+/// `signing_keys.provider` of a key held by HashiCorp Vault's Transit engine.
+pub const PROVIDER_VAULT_TRANSIT: &str = "vault_transit";
+
 impl SigningKey {
+    /// Whether the private key is held by Vault Transit rather than stored
+    /// (encrypted) on this row.
+    pub fn is_vault_transit(&self) -> bool {
+        self.provider == PROVIDER_VAULT_TRANSIT
+    }
+
     /// Whether this key can produce an OpenPGP chain — a detached signature
     /// (`repomd.xml.asc`, `Release.gpg`) plus an importable public key that
     /// `dnf`/`apt` will accept.
@@ -62,6 +85,12 @@ pub struct SigningKeyPublic {
     pub is_active: bool,
     pub created_at: DateTime<Utc>,
     pub last_used_at: Option<DateTime<Utc>>,
+    /// `local` or `vault_transit`.
+    pub provider: String,
+    /// `hashivault://<transit key>` for a `vault_transit` key.
+    pub kms_uri: Option<String>,
+    /// The Transit key version this key signs with.
+    pub kms_key_version: Option<i32>,
 }
 
 impl From<SigningKey> for SigningKeyPublic {
@@ -81,6 +110,9 @@ impl From<SigningKey> for SigningKeyPublic {
             is_active: k.is_active,
             created_at: k.created_at,
             last_used_at: k.last_used_at,
+            provider: k.provider,
+            kms_uri: k.kms_uri,
+            kms_key_version: k.kms_key_version,
         }
     }
 }
@@ -138,7 +170,7 @@ mod tests {
             fingerprint: Some("ABCDEF1234567890".to_string()),
             key_id: Some("12345678".to_string()),
             public_key_pem: "-----BEGIN PGP PUBLIC KEY BLOCK-----...".to_string(),
-            private_key_enc: vec![1, 2, 3, 4, 5],
+            private_key_enc: Some(vec![1, 2, 3, 4, 5]),
             algorithm: "RSA".to_string(),
             uid_name: Some("Test User".to_string()),
             uid_email: Some("test@example.com".to_string()),
@@ -148,6 +180,9 @@ mod tests {
             created_by: None,
             rotated_from: None,
             last_used_at: Some(now),
+            provider: PROVIDER_LOCAL.to_string(),
+            kms_uri: None,
+            kms_key_version: None,
         };
 
         let public: SigningKeyPublic = key.into();
@@ -178,7 +213,7 @@ mod tests {
             fingerprint: None,
             key_id: None,
             public_key_pem: "PEM".to_string(),
-            private_key_enc: vec![],
+            private_key_enc: Some(vec![]),
             algorithm: "Ed25519".to_string(),
             uid_name: None,
             uid_email: None,
@@ -188,6 +223,9 @@ mod tests {
             created_by: None,
             rotated_from: None,
             last_used_at: None,
+            provider: PROVIDER_LOCAL.to_string(),
+            kms_uri: None,
+            kms_key_version: None,
         };
 
         let public: SigningKeyPublic = key.into();
