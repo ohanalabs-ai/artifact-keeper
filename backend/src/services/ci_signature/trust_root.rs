@@ -11,8 +11,14 @@ use super::{TrustError, TrustRoot, VerifyingKey};
 
 /// Parse one PEM `PUBLIC KEY` (SubjectPublicKeyInfo) block, the format of
 /// `cosign.pub` and of `cosign public-key`. Refuses any key that is not on the
-/// P-256 curve (P-384, RSA, Ed25519, ...) with the reason.
+/// P-256 curve (P-384, RSA, Ed25519, ...) with the reason, and a string
+/// holding more than one PEM block (one entry is one key, so a second block
+/// is never silently dropped or used).
 pub fn parse_p256_public_key_pem(pem: &str) -> Result<VerifyingKey, String> {
+    let blocks = pem.matches("-----BEGIN ").count();
+    if blocks != 1 {
+        return Err(format!("expected exactly one PEM block, found {blocks}"));
+    }
     VerifyingKey::from_public_key_pem(pem.trim()).map_err(|e| e.to_string())
 }
 

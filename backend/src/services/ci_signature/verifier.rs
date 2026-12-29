@@ -1,5 +1,14 @@
 //! [`CosignVerifier`]: finds an image's cosign signatures in its repository
 //! and checks them with [`super::payload`].
+//!
+//! Signature artifacts are written by whoever may push to the repository, so
+//! every read and every loop is bounded by the `MAX_*` constants below. Only
+//! ECDSA verifications use the signature budget: a candidate rejected by a
+//! cheap check (no annotation, undecodable signature, a payload naming
+//! another digest or type, a size or digest mismatch) costs nothing from it,
+//! so such junk cannot push a valid signature out of reach. Reaching a bound
+//! is recorded as [`SignatureError::CandidateLimit`] and makes the result
+//! [`VerifyError::Inconclusive`] (retryable), never a silent rejection.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -8,18 +17,30 @@ use async_trait::async_trait;
 use serde::Deserialize;
 
 use super::payload::{
-    self, SignatureError, VerifiedSignature, BUNDLE_PREDICATE_ANNOTATION,
-    COSIGN_SIGNATURE_ARTIFACT_TYPE, COSIGN_SIGN_PREDICATE_TYPE, SIGNATURE_ANNOTATION,
-    SIGSTORE_BUNDLE_V03_MEDIA_TYPE, SIMPLE_SIGNING_MEDIA_TYPE,
+    self, check_size, SignatureError, VerifiedSignature, BUNDLE_PREDICATE_ANNOTATION,
+    COSIGN_SIGNATURE_ARTIFACT_TYPE, COSIGN_SIGN_PREDICATE_TYPE, MAX_PAYLOAD_BYTES,
+    SIGNATURE_ANNOTATION, SIGSTORE_BUNDLE_V03_MEDIA_TYPE, SIMPLE_SIGNING_MEDIA_TYPE,
 };
 use super::{
-    CandidateFailure, ImageSignatureVerifier, ImageTarget, ManifestDigest, SignatureLayout,
-    TrustRoot, Verdict, VerifyError, VerifyingKey,
+    printable, CandidateFailure, ImageSignatureVerifier, ImageTarget, ManifestDigest,
+    SignatureLayout, TrustRoot, Verdict, VerifyError, VerifyingKey,
 };
 
-/// Most signature layers and bundles checked for one image. A signature
-/// repository is writable only by CI, so this bounds work, not an attack.
-pub const MAX_CANDIDATES: usize = 64;
+/// Largest signature manifest read (the `.sig` tag or a referrer).
+pub const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
+/// Most referrers of the image examined.
+pub const MAX_REFERRERS: usize = 256;
+/// Most signature layers of one manifest examined, cheap rejections included.
+pub const MAX_LAYERS_PER_MANIFEST: usize = 256;
+/// Most ECDSA signature checks (each against every trusted key) for one
+/// signature manifest. Per manifest, so a flooded `.sig` tag cannot use up the
+/// budget of the referrers, or the other way round.
+pub const MAX_SIGNATURE_CHECKS_PER_MANIFEST: usize = 64;
+/// Most ECDSA signature checks for one image across all its manifests.
+pub const MAX_SIGNATURE_CHECKS: usize = 512;
+/// Most failures kept in [`VerifyError::Rejected`] / `Inconclusive`; the
+/// rest are counted in `more_failures`.
+pub const MAX_RECORDED_FAILURES: usize = 32;
 
 /// The storage could not be read. The verifier stops: an image is never
 /// judged on a partial view of its signatures.
@@ -32,38 +53,53 @@ pub struct SourceError(pub String);
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ReferrerDescriptor {
     pub digest: String,
+    /// The manifest's size in bytes, as the descriptor states it.
+    pub size: u64,
     pub artifact_type: Option<String>,
     pub annotations: BTreeMap<String, String>,
 }
 
 /// Read access to one repository's OCI content, as the registry stores it.
+///
 /// Returned bytes are untrusted: the verifier checks every blob and
-/// by-digest manifest against its digest.
+/// by-digest manifest against its digest and size. `max_bytes` lets an
+/// implementation stop reading early: for an object larger than that it may
+/// return only its first `max_bytes + 1` bytes, which the verifier refuses as
+/// too large without hashing them.
 #[async_trait]
 pub trait SignatureSource: Send + Sync {
-    /// The manifest tagged `tag`, or `None`.
+    /// The manifest tagged `tag`, or `None` when there is no such tag.
     async fn manifest_by_tag(
         &self,
         repository: &str,
         tag: &str,
+        max_bytes: usize,
     ) -> Result<Option<Vec<u8>>, SourceError>;
 
     /// The manifest with digest `digest`, or `None`.
     async fn manifest_by_digest(
         &self,
         repository: &str,
-        digest: &str,
+        digest: &ManifestDigest,
+        max_bytes: usize,
     ) -> Result<Option<Vec<u8>>, SourceError>;
 
-    /// The manifests whose `subject` is `subject`. Empty when there are none.
+    /// The manifests whose `subject` is `subject`, at most `max_entries` of
+    /// them (an implementation may stop there). Empty when there are none.
     async fn referrers(
         &self,
         repository: &str,
         subject: &ManifestDigest,
+        max_entries: usize,
     ) -> Result<Vec<ReferrerDescriptor>, SourceError>;
 
     /// The blob with digest `digest`, or `None`.
-    async fn blob(&self, repository: &str, digest: &str) -> Result<Option<Vec<u8>>, SourceError>;
+    async fn blob(
+        &self,
+        repository: &str,
+        digest: &ManifestDigest,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, SourceError>;
 }
 
 #[derive(Deserialize)]
@@ -82,15 +118,33 @@ struct Manifest {
 struct Descriptor {
     media_type: String,
     digest: String,
+    /// Required by the OCI image spec; a descriptor without one is refused.
     #[serde(default)]
     size: Option<u64>,
     #[serde(default)]
     annotations: BTreeMap<String, String>,
 }
 
+/// A manifest's bytes, size-checked before they are hashed or parsed.
 fn parse_manifest(bytes: &[u8]) -> Result<Manifest, SignatureError> {
-    serde_json::from_slice(bytes)
-        .map_err(|e| SignatureError::MalformedPayload(format!("signature manifest: {e}")))
+    check_size(bytes.len(), MAX_MANIFEST_BYTES)?;
+    serde_json::from_slice(bytes).map_err(|e| {
+        SignatureError::MalformedPayload(format!(
+            "signature manifest: {}",
+            printable(&e.to_string())
+        ))
+    })
+}
+
+/// `bytes` are the object `digest` of `size` bytes: length first (cheap,
+/// and bounds the hashing), then the digest.
+fn check_content(bytes: &[u8], digest: &ManifestDigest, size: u64) -> Result<(), SignatureError> {
+    if bytes.len() as u64 != size || ManifestDigest::of_bytes(bytes) != *digest {
+        return Err(SignatureError::ContentMismatch {
+            digest: digest.to_string(),
+        });
+    }
+    Ok(())
 }
 
 /// Verifies cosign signatures over an image digest. See the module docs of
@@ -100,25 +154,55 @@ pub struct CosignVerifier {
     source: Arc<dyn SignatureSource>,
 }
 
-/// The signatures found so far, and the reasons the bad ones failed.
+/// The state of one image's search: the failures so far and the budgets.
 struct Search<'a> {
     target: &'a ImageTarget,
     keys: &'a [VerifyingKey],
     failures: Vec<CandidateFailure>,
-    candidates: usize,
+    more_failures: usize,
+    /// A failure that may go away on its own (missing object, a bound).
+    inconclusive: bool,
+    /// ECDSA checks used across all manifests.
+    checks: usize,
+}
+
+/// The ECDSA budget of one signature manifest.
+struct ManifestBudget {
+    checks: usize,
 }
 
 impl Search<'_> {
     fn fail(&mut self, layout: SignatureLayout, location: &str, error: SignatureError) {
-        self.failures.push(CandidateFailure {
-            layout,
-            location: location.to_string(),
+        if matches!(
             error,
-        });
+            SignatureError::Missing(_) | SignatureError::CandidateLimit(_)
+        ) {
+            self.inconclusive = true;
+        }
+        if self.failures.len() < MAX_RECORDED_FAILURES {
+            self.failures.push(CandidateFailure {
+                layout,
+                location: location.to_string(),
+                error,
+            });
+        } else {
+            self.more_failures += 1;
+        }
     }
 
-    fn full(&self) -> bool {
-        self.candidates >= MAX_CANDIDATES
+    /// Take one ECDSA check from both budgets, or say which one is spent.
+    fn take_check(&mut self, budget: &mut ManifestBudget) -> Result<(), SignatureError> {
+        if budget.checks >= MAX_SIGNATURE_CHECKS_PER_MANIFEST {
+            return Err(SignatureError::CandidateLimit(
+                "signature checks per signature manifest",
+            ));
+        }
+        if self.checks >= MAX_SIGNATURE_CHECKS {
+            return Err(SignatureError::CandidateLimit("signature checks per image"));
+        }
+        budget.checks += 1;
+        self.checks += 1;
+        Ok(())
     }
 }
 
@@ -127,44 +211,44 @@ impl CosignVerifier {
         Self { trust_root, source }
     }
 
-    /// A blob checked against its descriptor: present, of the stated size
-    /// and with the stated digest.
+    /// A layer blob checked against its descriptor: it has a sha256 digest
+    /// and a size within [`MAX_PAYLOAD_BYTES`], it is present, and its bytes
+    /// have that size and digest.
     async fn checked_blob(
         &self,
         repository: &str,
         descriptor: &Descriptor,
     ) -> Result<Result<Vec<u8>, SignatureError>, SourceError> {
-        let expected = match ManifestDigest::parse(&descriptor.digest) {
-            Ok(digest) => digest,
-            Err(e) => return Ok(Err(SignatureError::MalformedPayload(e.to_string()))),
+        let Ok(digest) = ManifestDigest::parse(&descriptor.digest) else {
+            return Ok(Err(SignatureError::MalformedPayload(
+                "layer digest is not a sha256 digest".to_string(),
+            )));
         };
-        if descriptor
-            .size
-            .is_some_and(|size| size > payload::MAX_PAYLOAD_BYTES as u64)
-        {
+        let Some(size) = descriptor.size else {
+            return Ok(Err(SignatureError::MalformedPayload(format!(
+                "layer {digest} has no size"
+            ))));
+        };
+        if size > MAX_PAYLOAD_BYTES as u64 {
             return Ok(Err(SignatureError::PayloadTooLarge {
-                len: descriptor.size.unwrap_or_default() as usize,
-                max: payload::MAX_PAYLOAD_BYTES,
+                len: usize::try_from(size).unwrap_or(usize::MAX),
+                max: MAX_PAYLOAD_BYTES,
             }));
         }
-        let Some(bytes) = self.source.blob(repository, expected.as_str()).await? else {
-            return Ok(Err(SignatureError::MalformedPayload(format!(
-                "blob {expected} is missing"
-            ))));
+        let Some(bytes) = self
+            .source
+            .blob(repository, &digest, MAX_PAYLOAD_BYTES)
+            .await?
+        else {
+            return Ok(Err(SignatureError::Missing(format!("blob {digest}"))));
         };
-        if ManifestDigest::of_bytes(&bytes) != expected
-            || descriptor
-                .size
-                .is_some_and(|size| size != bytes.len() as u64)
-        {
-            return Ok(Err(SignatureError::MalformedPayload(format!(
-                "blob {expected} does not match its descriptor"
-            ))));
+        if let Err(e) = check_content(&bytes, &digest, size) {
+            return Ok(Err(e));
         }
         Ok(Ok(bytes))
     }
 
-    /// Check every simple-signing layer of `manifest`; the first that
+    /// Check the simple-signing layers of `manifest`; the first that
     /// verifies wins.
     async fn check_simple_signing_layers(
         &self,
@@ -185,40 +269,61 @@ impl CosignVerifier {
                 SignatureError::MalformedPayload("no simple-signing layer".to_string()),
             );
         }
-        for layer in layers {
-            if search.full() {
-                break;
-            }
-            search.candidates += 1;
-            let Some(signature) = layer.annotations.get(SIGNATURE_ANNOTATION) else {
+        let mut budget = ManifestBudget { checks: 0 };
+        for (index, layer) in layers.into_iter().enumerate() {
+            let here = format!("{location} layer {index}");
+            if index >= MAX_LAYERS_PER_MANIFEST {
                 search.fail(
                     layout,
-                    location,
+                    &here,
+                    SignatureError::CandidateLimit("layers per signature manifest"),
+                );
+                break;
+            }
+            let Some(signature_b64) = layer.annotations.get(SIGNATURE_ANNOTATION) else {
+                search.fail(
+                    layout,
+                    &here,
                     SignatureError::MalformedSignature(format!(
-                        "layer {} has no {SIGNATURE_ANNOTATION} annotation",
-                        layer.digest
+                        "no {SIGNATURE_ANNOTATION} annotation"
                     )),
                 );
                 continue;
             };
-            let outcome = match self.checked_blob(&search.target.repository, layer).await? {
-                Ok(blob) => payload::verify_simple_signing(
-                    &blob,
-                    signature,
-                    &search.target.digest,
-                    search.keys,
-                ),
-                Err(e) => Err(e),
+            let signature = match payload::decode_signature(signature_b64) {
+                Ok(signature) => signature,
+                Err(e) => {
+                    search.fail(layout, &here, e);
+                    continue;
+                }
             };
-            match outcome {
-                Ok(verified) => return Ok(Some(verified)),
-                Err(e) => search.fail(layout, location, e),
+            let blob = match self.checked_blob(&search.target.repository, layer).await? {
+                Ok(blob) => blob,
+                Err(e) => {
+                    search.fail(layout, &here, e);
+                    continue;
+                }
+            };
+            let claims = match payload::simple_signing_claims(&blob, &search.target.digest) {
+                Ok(claims) => claims,
+                Err(e) => {
+                    search.fail(layout, &here, e);
+                    continue;
+                }
+            };
+            if let Err(limit) = search.take_check(&mut budget) {
+                search.fail(layout, &here, limit);
+                break;
+            }
+            match payload::match_key(&blob, &signature, search.keys) {
+                Ok(key) => return Ok(Some(VerifiedSignature { key, claims })),
+                Err(e) => search.fail(layout, &here, e),
             }
         }
         Ok(None)
     }
 
-    /// Check every sigstore bundle layer of `manifest`.
+    /// Check the sigstore bundle layers of `manifest`.
     async fn check_bundle_layers(
         &self,
         search: &mut Search<'_>,
@@ -238,26 +343,55 @@ impl CosignVerifier {
                 SignatureError::MalformedPayload("no sigstore bundle layer".to_string()),
             );
         }
-        for layer in layers {
-            if search.full() {
+        let mut budget = ManifestBudget { checks: 0 };
+        'layers: for (index, layer) in layers.into_iter().enumerate() {
+            let here = format!("{location} layer {index}");
+            if index >= MAX_LAYERS_PER_MANIFEST {
+                search.fail(
+                    layout,
+                    &here,
+                    SignatureError::CandidateLimit("layers per signature manifest"),
+                );
                 break;
             }
-            search.candidates += 1;
-            let outcome = match self.checked_blob(&search.target.repository, layer).await? {
-                Ok(blob) => {
-                    payload::verify_sigstore_bundle(&blob, &search.target.digest, search.keys)
+            let blob = match self.checked_blob(&search.target.repository, layer).await? {
+                Ok(blob) => blob,
+                Err(e) => {
+                    search.fail(layout, &here, e);
+                    continue;
                 }
-                Err(e) => Err(e),
             };
-            match outcome {
-                Ok(verified) => return Ok(Some(verified)),
-                Err(e) => search.fail(layout, location, e),
+            let prepared = match payload::prepare_sigstore_bundle(&blob, &search.target.digest) {
+                Ok(prepared) => prepared,
+                Err(e) => {
+                    search.fail(layout, &here, e);
+                    continue;
+                }
+            };
+            for signature in &prepared.signatures {
+                if let Err(limit) = search.take_check(&mut budget) {
+                    search.fail(layout, &here, limit);
+                    break 'layers;
+                }
+                if let Ok(key) = payload::match_key(&prepared.pae, signature, search.keys) {
+                    return Ok(Some(VerifiedSignature {
+                        key,
+                        claims: prepared.claims,
+                    }));
+                }
             }
+            let error = if prepared.truncated {
+                SignatureError::CandidateLimit("signatures per DSSE envelope")
+            } else {
+                SignatureError::NoMatchingKey
+            };
+            search.fail(layout, &here, error);
         }
         Ok(None)
     }
 
-    /// The legacy `sha256-<hex>.sig` tag, if there is one.
+    /// The legacy `sha256-<hex>.sig` tag, if there is one. Its manifest has
+    /// no `subject`: the digest inside the signed payload is the binding.
     async fn check_legacy_tag(
         &self,
         search: &mut Search<'_>,
@@ -266,7 +400,7 @@ impl CosignVerifier {
         let tag = search.target.digest.legacy_signature_tag();
         let Some(bytes) = self
             .source
-            .manifest_by_tag(&search.target.repository, &tag)
+            .manifest_by_tag(&search.target.repository, &tag, MAX_MANIFEST_BYTES)
             .await?
         else {
             return Ok(None);
@@ -288,6 +422,7 @@ impl CosignVerifier {
     async fn check_referrer(
         &self,
         search: &mut Search<'_>,
+        index: usize,
         referrer: &ReferrerDescriptor,
     ) -> Result<Option<(VerifiedSignature, SignatureLayout, ManifestDigest)>, SourceError> {
         let layout = match referrer.artifact_type.as_deref() {
@@ -299,32 +434,33 @@ impl CosignVerifier {
         if is_other_predicate(&referrer.annotations) {
             return Ok(None);
         }
-        let location = referrer.digest.clone();
-        let digest = match ManifestDigest::parse(&referrer.digest) {
-            Ok(digest) => digest,
-            Err(e) => {
-                search.fail(
-                    layout,
-                    &location,
-                    SignatureError::MalformedPayload(e.to_string()),
-                );
-                return Ok(None);
-            }
+        let Ok(digest) = ManifestDigest::parse(&referrer.digest) else {
+            search.fail(
+                layout,
+                &format!("referrer {index}"),
+                SignatureError::MalformedPayload("referrer digest is not a sha256 digest".into()),
+            );
+            return Ok(None);
         };
+        let location = digest.to_string();
+        if let Err(e) = check_size(
+            usize::try_from(referrer.size).unwrap_or(usize::MAX),
+            MAX_MANIFEST_BYTES,
+        ) {
+            search.fail(layout, &location, e);
+            return Ok(None);
+        }
         let fetched = self
             .source
-            .manifest_by_digest(&search.target.repository, digest.as_str())
+            .manifest_by_digest(&search.target.repository, &digest, MAX_MANIFEST_BYTES)
             .await?;
         let manifest = match fetched {
-            None => Err(SignatureError::MalformedPayload(
-                "referrer manifest is missing".to_string(),
-            )),
-            Some(bytes) if ManifestDigest::of_bytes(&bytes) != digest => {
-                Err(SignatureError::MalformedPayload(
-                    "referrer manifest does not match its digest".to_string(),
-                ))
+            None => Err(SignatureError::Missing(format!(
+                "referrer manifest {digest}"
+            ))),
+            Some(bytes) => {
+                check_content(&bytes, &digest, referrer.size).and_then(|()| parse_manifest(&bytes))
             }
-            Some(bytes) => parse_manifest(&bytes),
         };
         let manifest = match manifest {
             Ok(manifest) => manifest,
@@ -340,7 +476,7 @@ impl CosignVerifier {
                 &location,
                 SignatureError::DigestMismatch {
                     expected: search.target.digest.to_string(),
-                    found: subject.unwrap_or("no subject").to_string(),
+                    found: subject.map_or_else(|| "no subject".to_string(), printable),
                 },
             );
             return Ok(None);
@@ -401,7 +537,9 @@ impl ImageSignatureVerifier for CosignVerifier {
             target,
             keys: &keys,
             failures: Vec::new(),
-            candidates: 0,
+            more_failures: 0,
+            inconclusive: false,
+            checks: 0,
         };
 
         if let Some((verified, manifest)) = self.check_legacy_tag(&mut search).await? {
@@ -412,29 +550,42 @@ impl ImageSignatureVerifier for CosignVerifier {
                 verified,
             ));
         }
+        // One more than examined, to tell a full list from a longer one.
         let referrers = self
             .source
-            .referrers(&target.repository, &target.digest)
+            .referrers(&target.repository, &target.digest, MAX_REFERRERS + 1)
             .await?;
-        for referrer in &referrers {
-            if search.full() {
+        for (index, referrer) in referrers.iter().enumerate() {
+            if index >= MAX_REFERRERS {
+                search.fail(
+                    SignatureLayout::ReferrerSigstoreBundle,
+                    &format!("referrer {index}"),
+                    SignatureError::CandidateLimit("referrers per image"),
+                );
                 break;
             }
             if let Some((verified, layout, manifest)) =
-                self.check_referrer(&mut search, referrer).await?
+                self.check_referrer(&mut search, index, referrer).await?
             {
                 return Ok(verdict(target, layout, manifest, verified));
             }
         }
 
-        if search.failures.is_empty() {
-            Err(VerifyError::NoSignature {
-                digest: target.digest.clone(),
+        let digest = target.digest.clone();
+        let (failures, more_failures) = (search.failures, search.more_failures);
+        if failures.is_empty() && more_failures == 0 {
+            Err(VerifyError::NoSignature { digest })
+        } else if search.inconclusive {
+            Err(VerifyError::Inconclusive {
+                digest,
+                failures,
+                more_failures,
             })
         } else {
             Err(VerifyError::Rejected {
-                digest: target.digest.clone(),
-                failures: search.failures,
+                digest,
+                failures,
+                more_failures,
             })
         }
     }

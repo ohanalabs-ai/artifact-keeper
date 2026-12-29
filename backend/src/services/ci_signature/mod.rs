@@ -25,10 +25,27 @@
 //! input, an empty trust root or an unreachable key source are all a typed
 //! [`VerifyError`], never a valid [`Verdict`].
 //!
+//! Signature artifacts are writable by anyone who may push to the
+//! repository, so the search is bounded (the `MAX_*` constants in
+//! [`verifier`] and [`payload`]). Cheap rejections (a missing annotation, a
+//! payload naming another digest or type) do not use the ECDSA budget, so
+//! junk signatures of that kind cannot hide a valid one. When a bound is
+//! reached, or a listed object is missing from storage, and nothing verified,
+//! the result is [`VerifyError::Inconclusive`] (retryable: the image stays
+//! held), not a definite rejection.
+//!
 //! Only key-based verification is done here: the trusted CI key is the trust
 //! anchor, so transparency-log entries, certificates and timestamps in a
 //! signature are ignored (what `cosign verify --key ... --insecure-ignore-tlog`
-//! checks).
+//! checks). The CI key must be dedicated to signing images: anything it signs
+//! in one of the accepted formats is accepted.
+//!
+//! What is bound to the image is the signed digest only.
+//! `critical.identity.docker-reference` and `optional` are not checked, so a
+//! signature copied with the same digest into another repository verifies
+//! there too, by design. A legacy `.sig` manifest has no `subject`; the
+//! digest inside the signed payload is the binding. The caller derives
+//! [`ImageTarget::org`] from the repository (never from the pushed content).
 
 use std::fmt;
 
@@ -41,7 +58,8 @@ pub mod trust_root;
 pub mod verifier;
 
 pub use payload::{
-    dsse_pae, verify_sigstore_bundle, verify_simple_signing, KeyMatch, SignatureError,
+    decode_signature, dsse_pae, match_key, prepare_sigstore_bundle, simple_signing_claims,
+    verify_sigstore_bundle, verify_simple_signing, KeyMatch, PreparedBundle, SignatureError,
     VerifiedSignature,
 };
 pub use trust_root::{
@@ -86,7 +104,8 @@ pub struct ImageTarget {
 #[serde(transparent)]
 pub struct ManifestDigest(String);
 
-/// The string is not a `sha256:<64 lowercase hex>` digest.
+/// The string is not a `sha256:<64 lowercase hex>` digest. Holds the value
+/// passed through [`printable`], so it is safe to log.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("not a sha256 manifest digest: {0:?}")]
 pub struct InvalidDigest(pub String);
@@ -97,12 +116,12 @@ impl ManifestDigest {
     pub fn parse(value: &str) -> Result<Self, InvalidDigest> {
         let hex = value
             .strip_prefix("sha256:")
-            .ok_or_else(|| InvalidDigest(value.to_string()))?;
+            .ok_or_else(|| InvalidDigest(printable(value)))?;
         let lower_hex = |c: char| c.is_ascii_digit() || ('a'..='f').contains(&c);
         if hex.len() == 64 && hex.chars().all(lower_hex) {
             Ok(Self(value.to_string()))
         } else {
-            Err(InvalidDigest(value.to_string()))
+            Err(InvalidDigest(printable(value)))
         }
     }
 
@@ -231,7 +250,10 @@ pub enum TrustError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CandidateFailure {
     pub layout: SignatureLayout,
-    /// The tag or manifest digest the candidate was read from.
+    /// Where the candidate was read from: the `.sig` tag or a validated
+    /// manifest digest, with the layer index (`... layer 3`), or the
+    /// position of a referrer whose digest was invalid (`referrer 7`). Never
+    /// raw registry text.
     pub location: String,
     pub error: SignatureError,
 }
@@ -253,34 +275,79 @@ pub enum VerifyError {
     /// Neither a signature tag nor a signature referrer exists for the digest.
     #[error("no cosign signature found for {digest}")]
     NoSignature { digest: ManifestDigest },
-    /// Signatures exist, but none proves the digest signed by a trusted key.
-    #[error("no valid CI signature for {digest}: {}", join_failures(.failures))]
+    /// Signatures exist, but none proves the digest signed by a trusted key,
+    /// and every one was fully examined: a definite rejection.
+    #[error("no valid CI signature for {digest}: {}", join_failures(.failures, *.more_failures))]
     Rejected {
         digest: ManifestDigest,
+        /// The first [`verifier::MAX_RECORDED_FAILURES`] failures.
         failures: Vec<CandidateFailure>,
+        /// How many further failures were not recorded.
+        more_failures: usize,
+    },
+    /// Nothing verified, but the search was incomplete: an object the
+    /// storage listed was missing ([`SignatureError::Missing`]) or a search
+    /// bound was reached ([`SignatureError::CandidateLimit`]). Retryable: the
+    /// image stays held, and a later check may find the signature.
+    #[error("CI signature check incomplete for {digest}: {}", join_failures(.failures, *.more_failures))]
+    Inconclusive {
+        digest: ManifestDigest,
+        failures: Vec<CandidateFailure>,
+        more_failures: usize,
     },
     #[error(transparent)]
     Source(#[from] SourceError),
 }
 
 impl VerifyError {
-    /// Whether the outcome may change without anything new being pushed: the
-    /// key source or the storage was unavailable (a 503 for a caller), as
-    /// opposed to a definite rejection (a 422).
+    /// Whether the outcome may change without anything new being pushed
+    /// (a 503 for a caller; the image stays held): the key source or the
+    /// storage was unavailable, or the search was
+    /// [`Inconclusive`](Self::Inconclusive). Every other error is a definite
+    /// rejection (a 422).
     pub fn is_retryable(&self) -> bool {
         matches!(
             self,
-            Self::Trust(TrustError::Unavailable(_)) | Self::Source(_)
+            Self::Trust(TrustError::Unavailable(_)) | Self::Source(_) | Self::Inconclusive { .. }
         )
     }
 }
 
-fn join_failures(failures: &[CandidateFailure]) -> String {
-    failures
+fn join_failures(failures: &[CandidateFailure], more: usize) -> String {
+    let mut out = failures
         .iter()
         .map(ToString::to_string)
         .collect::<Vec<_>>()
-        .join("; ")
+        .join("; ");
+    if more > 0 {
+        out.push_str(&format!("; and {more} more"));
+    }
+    out
+}
+
+/// Most characters of an untrusted string kept by [`printable`].
+const PRINTABLE_MAX_CHARS: usize = 120;
+
+/// `value` made safe for an error message or a log line: at most
+/// [`PRINTABLE_MAX_CHARS`] characters, every character outside printable
+/// ASCII replaced by `?`. Every string taken from registry content (a payload
+/// field, a media type, a parser message) goes through this.
+pub(crate) fn printable(value: &str) -> String {
+    let mut out: String = value
+        .chars()
+        .take(PRINTABLE_MAX_CHARS)
+        .map(|c| {
+            if c.is_ascii_graphic() || c == ' ' {
+                c
+            } else {
+                '?'
+            }
+        })
+        .collect();
+    if value.chars().count() > PRINTABLE_MAX_CHARS {
+        out.push_str("...");
+    }
+    out
 }
 
 #[cfg(ak_test_shard = "services-1")]

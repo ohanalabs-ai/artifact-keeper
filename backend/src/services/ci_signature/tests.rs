@@ -5,10 +5,10 @@
 //! `cosign generate-key-pair`. Only the public key is kept; the private key
 //! was deleted. See `docs/operations/ci-signature-verification.md`.
 //! Signatures the CLI cannot be made to produce (wrong type, other digest,
-//! rotation) are made here with P-256 keys generated per test run.
+//! rotation, floods) are made here with P-256 keys generated per test run.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -17,9 +17,13 @@ use p256::ecdsa::signature::Signer as _;
 use p256::ecdsa::{Signature, SigningKey};
 
 use super::payload::{
-    dsse_pae, match_key, verify_sigstore_bundle, verify_simple_signing, SignatureError,
-    COSIGN_SIGNATURE_ARTIFACT_TYPE, IN_TOTO_PAYLOAD_TYPE, SIGNATURE_ANNOTATION,
+    decode_signature, dsse_pae, match_key, prepare_sigstore_bundle, verify_sigstore_bundle,
+    verify_simple_signing, SignatureError, COSIGN_SIGNATURE_ARTIFACT_TYPE, IN_TOTO_PAYLOAD_TYPE,
+    MAX_ENVELOPE_SIGNATURES, MAX_PAYLOAD_BYTES, SIGNATURE_ANNOTATION,
     SIGSTORE_BUNDLE_V03_MEDIA_TYPE, SIMPLE_SIGNING_MEDIA_TYPE,
+};
+use super::verifier::{
+    MAX_MANIFEST_BYTES, MAX_RECORDED_FAILURES, MAX_REFERRERS, MAX_SIGNATURE_CHECKS_PER_MANIFEST,
 };
 use super::*;
 
@@ -48,9 +52,15 @@ const IMAGE: &str = "sha256:bd44eb136a95dcc8dc58995e43abc40a413f2e8e3d4a2aae6bcc
 const OTHER_IMAGE: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000001";
 const ORG: &str = "acme";
 const REPO: &str = "acme/app";
+const COSIGN_SIGN: &str = "https://sigstore.dev/cosign/sign/v1";
+const SS_TYPE: &str = "cosign container image signature";
 
 fn image() -> ManifestDigest {
     ManifestDigest::parse(IMAGE).unwrap()
+}
+
+fn other_image() -> ManifestDigest {
+    ManifestDigest::parse(OTHER_IMAGE).unwrap()
 }
 
 fn cosign_key() -> VerifyingKey {
@@ -92,6 +102,16 @@ fn simple_signing_payload(digest: &str, kind: &str) -> Vec<u8> {
     .unwrap()
 }
 
+fn statement_with_digest(digest: serde_json::Value, statement_type: &str) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({
+        "_type": statement_type,
+        "subject": [{"name": "registry.example/acme/app", "digest": digest}],
+        "predicateType": COSIGN_SIGN,
+        "predicate": {},
+    }))
+    .unwrap()
+}
+
 fn in_toto_statement(sha256_hex: &str, predicate_type: &str) -> Vec<u8> {
     serde_json::to_vec(&serde_json::json!({
         "_type": "https://in-toto.io/Statement/v1",
@@ -102,18 +122,63 @@ fn in_toto_statement(sha256_hex: &str, predicate_type: &str) -> Vec<u8> {
     .unwrap()
 }
 
-fn signed_bundle(key: &SigningKey, statement: &[u8]) -> Vec<u8> {
-    let pae = dsse_pae(IN_TOTO_PAYLOAD_TYPE, statement);
+fn bundle_with_signatures(statement: &[u8], signatures: &[String]) -> Vec<u8> {
+    let sigs: Vec<serde_json::Value> = signatures
+        .iter()
+        .map(|s| serde_json::json!({ "sig": s }))
+        .collect();
     serde_json::to_vec(&serde_json::json!({
         "mediaType": SIGSTORE_BUNDLE_V03_MEDIA_TYPE,
         "verificationMaterial": {"publicKey": {"hint": "x"}},
         "dsseEnvelope": {
             "payload": BASE64.encode(statement),
             "payloadType": IN_TOTO_PAYLOAD_TYPE,
-            "signatures": [{"sig": sign_b64(key, &pae)}],
+            "signatures": sigs,
         },
     }))
     .unwrap()
+}
+
+fn pae_signature(key: &SigningKey, statement: &[u8]) -> String {
+    sign_b64(key, &dsse_pae(IN_TOTO_PAYLOAD_TYPE, statement))
+}
+
+fn signed_bundle(key: &SigningKey, statement: &[u8]) -> Vec<u8> {
+    bundle_with_signatures(statement, &[pae_signature(key, statement)])
+}
+
+/// A simple-signing layer descriptor for `blob`.
+fn ss_layer(blob: &[u8], signature: Option<&str>) -> serde_json::Value {
+    let mut layer = serde_json::json!({
+        "mediaType": SIMPLE_SIGNING_MEDIA_TYPE,
+        "digest": ManifestDigest::of_bytes(blob).to_string(),
+        "size": blob.len(),
+    });
+    if let Some(signature) = signature {
+        layer["annotations"] = serde_json::json!({ SIGNATURE_ANNOTATION: signature });
+    }
+    layer
+}
+
+fn manifest_with(layers: Vec<serde_json::Value>, subject: Option<&str>) -> Vec<u8> {
+    let mut manifest = serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "layers": layers,
+    });
+    if let Some(subject) = subject {
+        manifest["subject"] = serde_json::json!({
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "digest": subject,
+            "size": 610,
+        });
+    }
+    serde_json::to_vec(&manifest).unwrap()
+}
+
+/// The real cosign layer: the fixture payload with the fixture signature.
+fn valid_layer() -> serde_json::Value {
+    ss_layer(SIMPLE_SIGNING_BLOB, Some(&legacy_signature_b64()))
 }
 
 // ---------------------------------------------------------------------------
@@ -125,8 +190,11 @@ struct MemorySource {
     tags: HashMap<String, Vec<u8>>,
     manifests: HashMap<String, Vec<u8>>,
     blobs: HashMap<String, Vec<u8>>,
-    referrers: Vec<ReferrerDescriptor>,
+    /// Referrers by the subject they were registered for.
+    referrers: HashMap<String, Vec<ReferrerDescriptor>>,
     unavailable: bool,
+    /// The `max_entries` of the last `referrers` call.
+    asked_referrers: Mutex<Option<usize>>,
 }
 
 impl MemorySource {
@@ -138,65 +206,110 @@ impl MemorySource {
         }
     }
 
+    /// What a real adapter may do with `max_bytes`: stop after one byte more.
+    fn capped(bytes: Option<&Vec<u8>>, max_bytes: usize) -> Option<Vec<u8>> {
+        bytes.map(|b| b[..b.len().min(max_bytes + 1)].to_vec())
+    }
+
     fn with_blob(mut self, bytes: &[u8]) -> Self {
-        self.blobs
-            .insert(ManifestDigest::of_bytes(bytes).to_string(), bytes.to_vec());
+        self.add_blob(bytes);
         self
     }
 
+    fn add_blob(&mut self, bytes: &[u8]) {
+        self.blobs
+            .insert(ManifestDigest::of_bytes(bytes).to_string(), bytes.to_vec());
+    }
+
     fn with_referrer(mut self, manifest: &[u8], artifact_type: &str) -> Self {
+        self.add_referrer_for(IMAGE, manifest, artifact_type);
+        self
+    }
+
+    fn add_referrer_for(&mut self, subject: &str, manifest: &[u8], artifact_type: &str) {
         let digest = ManifestDigest::of_bytes(manifest).to_string();
         self.manifests.insert(digest.clone(), manifest.to_vec());
-        self.referrers.push(ReferrerDescriptor {
-            digest,
-            artifact_type: Some(artifact_type.to_string()),
-            ..Default::default()
-        });
-        self
+        self.referrers
+            .entry(subject.to_string())
+            .or_default()
+            .push(ReferrerDescriptor {
+                digest,
+                size: manifest.len() as u64,
+                artifact_type: Some(artifact_type.to_string()),
+                ..Default::default()
+            });
+    }
+
+    fn set_legacy_tag(&mut self, manifest: &[u8]) {
+        self.tags
+            .insert(image().legacy_signature_tag(), manifest.to_vec());
     }
 
     /// The registry's state after `cosign sign --new-bundle-format=false`.
     fn legacy() -> Self {
         let mut source = Self::default().with_blob(SIMPLE_SIGNING_BLOB);
+        source.set_legacy_tag(LEGACY_SIG_MANIFEST);
         source
-            .tags
-            .insert(image().legacy_signature_tag(), LEGACY_SIG_MANIFEST.to_vec());
-        source
+    }
+
+    /// The registry's state after `cosign sign` (v3 default).
+    fn bundle() -> Self {
+        Self::default()
+            .with_blob(BUNDLE_BLOB)
+            .with_referrer(BUNDLE_MANIFEST, SIGSTORE_BUNDLE_V03_MEDIA_TYPE)
     }
 }
 
 #[async_trait]
 impl SignatureSource for MemorySource {
-    async fn manifest_by_tag(&self, repo: &str, tag: &str) -> Result<Option<Vec<u8>>, SourceError> {
+    async fn manifest_by_tag(
+        &self,
+        repo: &str,
+        tag: &str,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, SourceError> {
         self.check()?;
         assert_eq!(repo, REPO);
-        Ok(self.tags.get(tag).cloned())
+        Ok(Self::capped(self.tags.get(tag), max_bytes))
     }
 
     async fn manifest_by_digest(
         &self,
         repo: &str,
-        digest: &str,
+        digest: &ManifestDigest,
+        max_bytes: usize,
     ) -> Result<Option<Vec<u8>>, SourceError> {
         self.check()?;
         assert_eq!(repo, REPO);
-        Ok(self.manifests.get(digest).cloned())
+        Ok(Self::capped(self.manifests.get(digest.as_str()), max_bytes))
     }
 
     async fn referrers(
         &self,
         repo: &str,
-        _subject: &ManifestDigest,
+        subject: &ManifestDigest,
+        max_entries: usize,
     ) -> Result<Vec<ReferrerDescriptor>, SourceError> {
         self.check()?;
         assert_eq!(repo, REPO);
-        Ok(self.referrers.clone())
+        *self.asked_referrers.lock().unwrap() = Some(max_entries);
+        // Deliberately ignores `max_entries`: the verifier must bound itself.
+        Ok(self
+            .referrers
+            .get(subject.as_str())
+            .cloned()
+            .unwrap_or_default())
     }
 
-    async fn blob(&self, repo: &str, digest: &str) -> Result<Option<Vec<u8>>, SourceError> {
+    async fn blob(
+        &self,
+        repo: &str,
+        digest: &ManifestDigest,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, SourceError> {
         self.check()?;
         assert_eq!(repo, REPO);
-        Ok(self.blobs.get(digest).cloned())
+        Ok(Self::capped(self.blobs.get(digest.as_str()), max_bytes))
     }
 }
 
@@ -211,12 +324,12 @@ fn pem_of(key: &SigningKey) -> String {
         .unwrap()
 }
 
-async fn verify_with(
+async fn verify_source(
     keys: &[&str],
-    source: MemorySource,
+    source: Arc<MemorySource>,
     digest: &str,
 ) -> Result<Verdict, VerifyError> {
-    let verifier = CosignVerifier::new(trust_root(keys), Arc::new(source));
+    let verifier = CosignVerifier::new(trust_root(keys), source);
     verifier
         .verify(&ImageTarget {
             org: ORG.to_string(),
@@ -226,12 +339,38 @@ async fn verify_with(
         .await
 }
 
+async fn verify_with(
+    keys: &[&str],
+    source: MemorySource,
+    digest: &str,
+) -> Result<Verdict, VerifyError> {
+    verify_source(keys, Arc::new(source), digest).await
+}
+
+/// What a table-driven case expects the one failure to be.
+type ExpectedError = fn(&SignatureError) -> bool;
+
 fn rejection_reasons(result: Result<Verdict, VerifyError>) -> Vec<SignatureError> {
     match result {
         Err(VerifyError::Rejected { failures, .. }) => {
             failures.into_iter().map(|f| f.error).collect()
         }
         other => panic!("expected a rejection, got {other:?}"),
+    }
+}
+
+fn inconclusive_reasons(result: Result<Verdict, VerifyError>) -> Vec<SignatureError> {
+    match result {
+        Err(e @ VerifyError::Inconclusive { .. }) => {
+            assert!(e.is_retryable());
+            match e {
+                VerifyError::Inconclusive { failures, .. } => {
+                    failures.into_iter().map(|f| f.error).collect()
+                }
+                _ => unreachable!(),
+            }
+        }
+        other => panic!("expected an inconclusive result, got {other:?}"),
     }
 }
 
@@ -253,7 +392,7 @@ fn fixture_digests_match_what_the_registry_reported() {
 }
 
 // ---------------------------------------------------------------------------
-// ManifestDigest
+// ManifestDigest and printable
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -274,6 +413,19 @@ fn manifest_digest_accepts_only_lowercase_sha256() {
     ] {
         assert!(ManifestDigest::parse(bad).is_err(), "{bad:?}");
     }
+}
+
+#[test]
+fn untrusted_strings_are_made_printable_and_short() {
+    let hostile = format!("evil\n\u{1b}[31m{}", "x".repeat(500));
+    let shown = printable(&hostile);
+    assert!(shown.starts_with("evil??[31m"));
+    assert!(shown.ends_with("..."));
+    assert!(shown.len() <= 130);
+    assert!(!shown.contains('\n'));
+    let err = ManifestDigest::parse(&hostile).unwrap_err();
+    assert!(!err.to_string().contains('\n'));
+    assert!(err.to_string().len() < 200);
 }
 
 // ---------------------------------------------------------------------------
@@ -303,6 +455,7 @@ async fn pem_trust_root_refuses_an_unknown_org() {
 
 #[test]
 fn pem_trust_root_refuses_keys_that_are_not_p256() {
+    let two_blocks = format!("{COSIGN_PUB}{}", pem_of(&fresh_key()));
     for (name, pem) in [
         ("P-384", P384_PUB),
         ("Ed25519", ED25519_PUB),
@@ -311,6 +464,7 @@ fn pem_trust_root_refuses_keys_that_are_not_p256() {
             "-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----\n",
         ),
         ("empty", ""),
+        ("two PEM blocks", two_blocks.as_str()),
     ] {
         let err = PemTrustRoot::new([(ORG, [COSIGN_PUB, pem])]).unwrap_err();
         assert!(
@@ -357,7 +511,7 @@ fn cosign_simple_signing_fixture_verifies() {
             docker_reference,
             optional,
         } => {
-            assert_eq!(signature_type, "cosign container image signature");
+            assert_eq!(signature_type, SS_TYPE);
             assert_eq!(manifest_digest, IMAGE);
             assert_eq!(docker_reference.as_deref(), Some("localhost:5055/acme/app"));
             assert_eq!(optional, None);
@@ -403,7 +557,7 @@ fn a_tampered_payload_does_not_verify() {
         verify_simple_signing(
             retargeted.as_bytes(),
             &legacy_signature_b64(),
-            &ManifestDigest::parse(OTHER_IMAGE).unwrap(),
+            &other_image(),
             &[cosign_key()]
         ),
         Err(SignatureError::NoMatchingKey)
@@ -412,12 +566,11 @@ fn a_tampered_payload_does_not_verify() {
 
 #[test]
 fn a_valid_signature_for_another_digest_is_a_mismatch() {
-    let expected = ManifestDigest::parse(OTHER_IMAGE).unwrap();
     assert_eq!(
         verify_simple_signing(
             SIMPLE_SIGNING_BLOB,
             &legacy_signature_b64(),
-            &expected,
+            &other_image(),
             &[cosign_key()]
         ),
         Err(SignatureError::DigestMismatch {
@@ -425,6 +578,26 @@ fn a_valid_signature_for_another_digest_is_a_mismatch() {
             found: IMAGE.to_string(),
         })
     );
+}
+
+#[test]
+fn a_signed_digest_in_another_spelling_is_a_mismatch() {
+    let key = fresh_key();
+    let upper = format!("sha256:{}", image().hex().to_uppercase());
+    let sha512 = format!("sha512:{}", image().hex());
+    for spelling in [upper, sha512] {
+        let payload = simple_signing_payload(&spelling, SS_TYPE);
+        let result = verify_simple_signing(
+            &payload,
+            &sign_b64(&key, &payload),
+            &image(),
+            &[*key.verifying_key()],
+        );
+        assert!(
+            matches!(result, Err(SignatureError::DigestMismatch { .. })),
+            "{spelling}: {result:?}"
+        );
+    }
 }
 
 #[test]
@@ -440,7 +613,7 @@ fn a_signed_payload_of_another_type_is_refused() {
     assert_eq!(
         result,
         Err(SignatureError::WrongType {
-            expected: "cosign container image signature".to_string(),
+            expected: SS_TYPE.to_string(),
             found: "atomic container signature".to_string(),
         })
     );
@@ -449,7 +622,7 @@ fn a_signed_payload_of_another_type_is_refused() {
 #[test]
 fn a_freshly_signed_payload_verifies_with_its_claims() {
     let key = fresh_key();
-    let payload = simple_signing_payload(IMAGE, "cosign container image signature");
+    let payload = simple_signing_payload(IMAGE, SS_TYPE);
     let verified = verify_simple_signing(
         &payload,
         &sign_b64(&key, &payload),
@@ -486,18 +659,49 @@ fn malformed_signatures_are_typed_errors() {
 #[test]
 fn a_signed_payload_that_is_not_simple_signing_json_is_malformed() {
     let key = fresh_key();
-    for payload in [&b"not json"[..], br#"{"critical":{}}"#, br#"[]"#] {
+    let good = String::from_utf8(simple_signing_payload(IMAGE, SS_TYPE)).unwrap();
+    let payloads: Vec<Vec<u8>> = vec![
+        b"not json".to_vec(),
+        br#"{"critical":{}}"#.to_vec(),
+        b"[]".to_vec(),
+        // A repeated field: a second `critical` must not override the first.
+        format!(r#"{{"critical":{{"type":"{SS_TYPE}","image":{{"docker-manifest-digest":"{OTHER_IMAGE}"}}}},"critical":{{"type":"{SS_TYPE}","image":{{"docker-manifest-digest":"{IMAGE}"}}}}}}"#).into_bytes(),
+        // A repeated `type` inside `critical`.
+        format!(r#"{{"critical":{{"type":"x","type":"{SS_TYPE}","image":{{"docker-manifest-digest":"{IMAGE}"}}}}}}"#).into_bytes(),
+        // Bytes after the JSON document.
+        format!("{good}{{}}").into_bytes(),
+        format!("{good}trailing").into_bytes(),
+    ];
+    for payload in payloads {
         let result = verify_simple_signing(
-            payload,
-            &sign_b64(&key, payload),
+            &payload,
+            &sign_b64(&key, &payload),
             &image(),
             &[*key.verifying_key()],
         );
         assert!(
             matches!(result, Err(SignatureError::MalformedPayload(_))),
-            "{result:?}"
+            "{}: {result:?}",
+            String::from_utf8_lossy(&payload)
         );
     }
+}
+
+#[test]
+fn a_hostile_payload_type_is_sanitized_in_the_error() {
+    let key = fresh_key();
+    let kind = format!("evil\ntype{}", "y".repeat(1000));
+    let payload = simple_signing_payload(IMAGE, &kind);
+    let err = verify_simple_signing(
+        &payload,
+        &sign_b64(&key, &payload),
+        &image(),
+        &[*key.verifying_key()],
+    )
+    .unwrap_err();
+    let text = err.to_string();
+    assert!(!text.contains('\n'), "{text}");
+    assert!(text.len() < 300, "{}", text.len());
 }
 
 #[test]
@@ -524,17 +728,22 @@ fn no_keys_verify_nothing() {
         verify_sigstore_bundle(BUNDLE_BLOB, &image(), &[]),
         Err(SignatureError::EmptyTrustRoot)
     );
+    let signature = decode_signature(&legacy_signature_b64()).unwrap();
     assert_eq!(
-        match_key(b"x", b"y", &[]),
+        match_key(SIMPLE_SIGNING_BLOB, &signature, &[]),
         Err(SignatureError::EmptyTrustRoot)
     );
 }
 
 #[test]
 fn an_oversized_payload_is_refused_before_parsing() {
-    let big = vec![b' '; payload::MAX_PAYLOAD_BYTES + 1];
+    let big = vec![b' '; MAX_PAYLOAD_BYTES + 1];
     assert!(matches!(
         verify_simple_signing(&big, &legacy_signature_b64(), &image(), &[cosign_key()]),
+        Err(SignatureError::PayloadTooLarge { .. })
+    ));
+    assert!(matches!(
+        verify_sigstore_bundle(&big, &image(), &[cosign_key()]),
         Err(SignatureError::PayloadTooLarge { .. })
     ));
 }
@@ -565,7 +774,7 @@ fn cosign_bundle_fixture_verifies() {
             ..
         } => {
             assert_eq!(statement_type, "https://in-toto.io/Statement/v1");
-            assert_eq!(predicate_type, "https://sigstore.dev/cosign/sign/v1");
+            assert_eq!(predicate_type, COSIGN_SIGN);
             assert_eq!(subject_digest, IMAGE);
             assert!(key_hint.is_some());
         }
@@ -575,9 +784,8 @@ fn cosign_bundle_fixture_verifies() {
 
 #[test]
 fn a_bundle_for_another_digest_or_key_is_refused() {
-    let other = ManifestDigest::parse(OTHER_IMAGE).unwrap();
     assert!(matches!(
-        verify_sigstore_bundle(BUNDLE_BLOB, &other, &[cosign_key()]),
+        verify_sigstore_bundle(BUNDLE_BLOB, &other_image(), &[cosign_key()]),
         Err(SignatureError::DigestMismatch { .. })
     ));
     assert_eq!(
@@ -597,9 +805,8 @@ fn a_tampered_bundle_does_not_verify() {
         .replace(&IMAGE[7..], &OTHER_IMAGE[7..]);
     bundle["dsseEnvelope"]["payload"] = BASE64.encode(retargeted).into();
     let bytes = serde_json::to_vec(&bundle).unwrap();
-    let other = ManifestDigest::parse(OTHER_IMAGE).unwrap();
     assert_eq!(
-        verify_sigstore_bundle(&bytes, &other, &[cosign_key()]),
+        verify_sigstore_bundle(&bytes, &other_image(), &[cosign_key()]),
         Err(SignatureError::NoMatchingKey)
     );
 }
@@ -619,7 +826,7 @@ fn a_bundle_with_another_predicate_or_payload_type_is_refused() {
 
     let mut bundle: serde_json::Value = serde_json::from_slice(&signed_bundle(
         &key,
-        &in_toto_statement(image().hex(), "https://sigstore.dev/cosign/sign/v1"),
+        &in_toto_statement(image().hex(), COSIGN_SIGN),
     ))
     .unwrap();
     bundle["dsseEnvelope"]["payloadType"] = "text/plain".into();
@@ -630,13 +837,111 @@ fn a_bundle_with_another_predicate_or_payload_type_is_refused() {
 }
 
 #[test]
+fn statement_types_v1_and_v0_1_are_accepted_others_refused() {
+    let key = fresh_key();
+    let keys = [*key.verifying_key()];
+    let digest = serde_json::json!({ "sha256": image().hex() });
+    for accepted in [
+        "https://in-toto.io/Statement/v1",
+        "https://in-toto.io/Statement/v0.1",
+    ] {
+        let bundle = signed_bundle(&key, &statement_with_digest(digest.clone(), accepted));
+        assert!(
+            verify_sigstore_bundle(&bundle, &image(), &keys).is_ok(),
+            "{accepted}"
+        );
+    }
+    for refused in ["https://in-toto.io/Statement/v2", "", "Statement/v1"] {
+        let bundle = signed_bundle(&key, &statement_with_digest(digest.clone(), refused));
+        assert!(
+            matches!(
+                verify_sigstore_bundle(&bundle, &image(), &keys),
+                Err(SignatureError::WrongType { .. })
+            ),
+            "{refused}"
+        );
+    }
+}
+
+#[test]
+fn statement_subject_digests_are_matched_exactly() {
+    let key = fresh_key();
+    let keys = [*key.verifying_key()];
+    let v1 = "https://in-toto.io/Statement/v1";
+    let check = |digest: serde_json::Value| {
+        let bundle = signed_bundle(&key, &statement_with_digest(digest, v1));
+        verify_sigstore_bundle(&bundle, &image(), &keys)
+    };
+    // sha256 with another algorithm next to it: sha256 is what binds.
+    assert!(check(serde_json::json!({"sha256": image().hex(), "sha512": "00"})).is_ok());
+    for (name, digest) in [
+        ("only sha512", serde_json::json!({"sha512": image().hex()})),
+        ("no algorithm", serde_json::json!({})),
+        (
+            "upper-case hex",
+            serde_json::json!({"sha256": image().hex().to_uppercase()}),
+        ),
+        (
+            "another image",
+            serde_json::json!({"sha256": other_image().hex()}),
+        ),
+    ] {
+        assert!(
+            matches!(check(digest), Err(SignatureError::DigestMismatch { .. })),
+            "{name}"
+        );
+    }
+    // A repeated sha256 key must not let the last value win.
+    let repeated = format!(
+        r#"{{"_type":"{v1}","subject":[{{"digest":{{"sha256":"{}","sha256":"{}"}}}}],"predicateType":"{COSIGN_SIGN}","predicate":{{}}}}"#,
+        other_image().hex(),
+        image().hex()
+    );
+    let bundle = signed_bundle(&key, repeated.as_bytes());
+    assert!(matches!(
+        verify_sigstore_bundle(&bundle, &image(), &keys),
+        Err(SignatureError::MalformedPayload(_))
+    ));
+}
+
+#[test]
 fn a_freshly_signed_bundle_verifies() {
     let key = fresh_key();
-    let bundle = signed_bundle(
-        &key,
-        &in_toto_statement(image().hex(), "https://sigstore.dev/cosign/sign/v1"),
-    );
+    let bundle = signed_bundle(&key, &in_toto_statement(image().hex(), COSIGN_SIGN));
     assert!(verify_sigstore_bundle(&bundle, &image(), &[*key.verifying_key()]).is_ok());
+}
+
+#[test]
+fn dsse_signatures_are_tried_in_order_up_to_the_limit() {
+    let key = fresh_key();
+    let keys = [*key.verifying_key()];
+    let statement = in_toto_statement(image().hex(), COSIGN_SIGN);
+    let good = pae_signature(&key, &statement);
+    let untrusted = pae_signature(&fresh_key(), &statement);
+
+    // A bad then a good signature.
+    let bundle = bundle_with_signatures(&statement, &[untrusted.clone(), good.clone()]);
+    assert!(verify_sigstore_bundle(&bundle, &image(), &keys).is_ok());
+    // A malformed then a good signature.
+    let bundle = bundle_with_signatures(&statement, &["!!".to_string(), good.clone()]);
+    assert!(verify_sigstore_bundle(&bundle, &image(), &keys).is_ok());
+
+    // The good one is the last that is tried.
+    let mut sigs = vec![untrusted.clone(); MAX_ENVELOPE_SIGNATURES - 1];
+    sigs.push(good.clone());
+    let bundle = bundle_with_signatures(&statement, &sigs);
+    assert!(verify_sigstore_bundle(&bundle, &image(), &keys).is_ok());
+
+    // The good one is past the limit: a bound, not a rejection.
+    let mut sigs = vec![untrusted; MAX_ENVELOPE_SIGNATURES];
+    sigs.push(good);
+    let bundle = bundle_with_signatures(&statement, &sigs);
+    assert_eq!(
+        verify_sigstore_bundle(&bundle, &image(), &keys),
+        Err(SignatureError::CandidateLimit(
+            "signatures per DSSE envelope"
+        ))
+    );
 }
 
 #[test]
@@ -668,21 +973,43 @@ fn unsupported_or_malformed_bundles_are_typed_errors() {
             Err(SignatureError::MalformedPayload(_))
         ));
     }
+    // Both a DSSE envelope and a message signature.
+    let mut both: serde_json::Value = serde_json::from_slice(BUNDLE_BLOB).unwrap();
+    both["messageSignature"] = serde_json::json!({"signature": "AAAA"});
+    assert!(matches!(
+        verify_sigstore_bundle(&serde_json::to_vec(&both).unwrap(), &image(), &keys),
+        Err(SignatureError::MalformedPayload(_))
+    ));
+    // An envelope with no signatures.
+    let statement = in_toto_statement(image().hex(), COSIGN_SIGN);
+    let empty = bundle_with_signatures(&statement, &[]);
+    assert!(matches!(
+        verify_sigstore_bundle(&empty, &image(), &keys),
+        Err(SignatureError::MalformedPayload(_))
+    ));
     // Two subjects: not the one-image statement cosign sign writes.
     let key = fresh_key();
-    let mut statement: serde_json::Value = serde_json::from_slice(&in_toto_statement(
-        image().hex(),
-        "https://sigstore.dev/cosign/sign/v1",
-    ))
-    .unwrap();
-    statement["subject"] = serde_json::json!([
+    let mut two: serde_json::Value = serde_json::from_slice(&statement).unwrap();
+    two["subject"] = serde_json::json!([
         {"digest": {"sha256": image().hex()}},
         {"digest": {"sha256": image().hex()}},
     ]);
-    let two = signed_bundle(&key, &serde_json::to_vec(&statement).unwrap());
+    let two = signed_bundle(&key, &serde_json::to_vec(&two).unwrap());
     assert!(matches!(
         verify_sigstore_bundle(&two, &image(), &[*key.verifying_key()]),
         Err(SignatureError::MalformedPayload(_))
+    ));
+}
+
+#[test]
+fn bundle_claims_are_checked_before_any_signature() {
+    // A bundle for another image is refused without an ECDSA check: there is
+    // no signature at all to check.
+    let statement = in_toto_statement(other_image().hex(), COSIGN_SIGN);
+    let bundle = bundle_with_signatures(&statement, &["!!".to_string()]);
+    assert!(matches!(
+        prepare_sigstore_bundle(&bundle, &image()),
+        Err(SignatureError::DigestMismatch { .. })
     ));
 }
 
@@ -719,12 +1046,17 @@ async fn verifier_accepts_a_simple_signing_referrer() {
 
 #[tokio::test]
 async fn verifier_accepts_a_sigstore_bundle_referrer() {
-    let source = MemorySource::default()
-        .with_blob(BUNDLE_BLOB)
-        .with_referrer(BUNDLE_MANIFEST, SIGSTORE_BUNDLE_V03_MEDIA_TYPE);
-    let verdict = verify_with(&[COSIGN_PUB], source, IMAGE).await.unwrap();
+    let source = Arc::new(MemorySource::bundle());
+    let verdict = verify_source(&[COSIGN_PUB], source.clone(), IMAGE)
+        .await
+        .unwrap();
     assert_eq!(verdict.layout, SignatureLayout::ReferrerSigstoreBundle);
     assert!(matches!(verdict.claims, Claims::InTotoStatement { .. }));
+    // The verifier asks for one referrer more than it examines.
+    assert_eq!(
+        *source.asked_referrers.lock().unwrap(),
+        Some(MAX_REFERRERS + 1)
+    );
     // The verdict serializes for an audit record.
     let json = serde_json::to_value(&verdict).unwrap();
     assert_eq!(json["layout"], "referrer_sigstore_bundle");
@@ -743,12 +1075,17 @@ async fn verifier_matches_the_second_key_of_a_rotation() {
 #[tokio::test]
 async fn verifier_with_the_wrong_key_rejects() {
     let other = pem_of(&fresh_key());
-    let reasons = rejection_reasons(verify_with(&[&other], MemorySource::legacy(), IMAGE).await);
-    assert_eq!(reasons, vec![SignatureError::NoMatchingKey]);
+    let result = verify_with(&[&other], MemorySource::legacy(), IMAGE).await;
+    assert!(!result.as_ref().unwrap_err().is_retryable());
+    assert_eq!(
+        rejection_reasons(result),
+        vec![SignatureError::NoMatchingKey]
+    );
 }
 
 #[tokio::test]
 async fn verifier_with_an_empty_trust_root_rejects() {
+    // The org is configured, with an empty key list.
     let result = verify_with(&[], MemorySource::legacy(), IMAGE).await;
     assert_eq!(
         result,
@@ -779,22 +1116,70 @@ async fn verifier_for_an_unknown_org_rejects() {
 
 #[tokio::test]
 async fn verifier_without_any_signature_says_so() {
+    assert_eq!(
+        verify_with(&[COSIGN_PUB], MemorySource::default(), IMAGE).await,
+        Err(VerifyError::NoSignature { digest: image() })
+    );
+}
+
+#[tokio::test]
+async fn referrers_of_unknown_artifact_types_are_not_signatures() {
     let mut source = MemorySource::default();
-    // Unrelated referrers (an SBOM, an attestation bundle) are not signatures.
-    source.referrers.push(ReferrerDescriptor {
-        digest: OTHER_IMAGE.to_string(),
-        artifact_type: Some("application/spdx+json".to_string()),
-        ..Default::default()
-    });
-    source.referrers.push(ReferrerDescriptor {
-        digest: OTHER_IMAGE.to_string(),
-        artifact_type: Some(SIGSTORE_BUNDLE_V03_MEDIA_TYPE.to_string()),
-        annotations: [(
-            "dev.sigstore.bundle.predicateType".to_string(),
-            "https://slsa.dev/provenance/v1".to_string(),
-        )]
-        .into(),
-    });
+    source.referrers.insert(
+        IMAGE.to_string(),
+        vec![
+            ReferrerDescriptor {
+                digest: OTHER_IMAGE.to_string(),
+                size: 10,
+                artifact_type: Some("application/spdx+json".to_string()),
+                ..Default::default()
+            },
+            ReferrerDescriptor {
+                digest: OTHER_IMAGE.to_string(),
+                size: 10,
+                artifact_type: None,
+                ..Default::default()
+            },
+        ],
+    );
+    assert_eq!(
+        verify_with(&[COSIGN_PUB], source, IMAGE).await,
+        Err(VerifyError::NoSignature { digest: image() })
+    );
+}
+
+#[tokio::test]
+async fn attestation_bundles_are_skipped_by_their_predicate_annotation() {
+    // Announced on the referrers list entry: not even fetched.
+    let mut source = MemorySource::default();
+    source.referrers.insert(
+        IMAGE.to_string(),
+        vec![ReferrerDescriptor {
+            digest: OTHER_IMAGE.to_string(),
+            size: 10,
+            artifact_type: Some(SIGSTORE_BUNDLE_V03_MEDIA_TYPE.to_string()),
+            annotations: [(
+                "dev.sigstore.bundle.predicateType".to_string(),
+                "https://slsa.dev/provenance/v1".to_string(),
+            )]
+            .into(),
+        }],
+    );
+    assert_eq!(
+        verify_with(&[COSIGN_PUB], source, IMAGE).await,
+        Err(VerifyError::NoSignature { digest: image() })
+    );
+
+    // Announced only on the fetched manifest.
+    let mut manifest: serde_json::Value = serde_json::from_slice(BUNDLE_MANIFEST).unwrap();
+    manifest["annotations"]["dev.sigstore.bundle.predicateType"] =
+        "https://slsa.dev/provenance/v1".into();
+    let source = MemorySource::default()
+        .with_blob(BUNDLE_BLOB)
+        .with_referrer(
+            &serde_json::to_vec(&manifest).unwrap(),
+            SIGSTORE_BUNDLE_V03_MEDIA_TYPE,
+        );
     assert_eq!(
         verify_with(&[COSIGN_PUB], source, IMAGE).await,
         Err(VerifyError::NoSignature { digest: image() })
@@ -805,10 +1190,10 @@ async fn verifier_without_any_signature_says_so() {
 async fn verifier_rejects_a_signature_tag_for_another_digest() {
     // The tag of OTHER_IMAGE holds a signature that names IMAGE.
     let mut source = MemorySource::default().with_blob(SIMPLE_SIGNING_BLOB);
-    let other = ManifestDigest::parse(OTHER_IMAGE).unwrap();
-    source
-        .tags
-        .insert(other.legacy_signature_tag(), LEGACY_SIG_MANIFEST.to_vec());
+    source.tags.insert(
+        other_image().legacy_signature_tag(),
+        LEGACY_SIG_MANIFEST.to_vec(),
+    );
     let reasons = rejection_reasons(verify_with(&[COSIGN_PUB], source, OTHER_IMAGE).await);
     assert!(matches!(
         reasons[..],
@@ -818,9 +1203,13 @@ async fn verifier_rejects_a_signature_tag_for_another_digest() {
 
 #[tokio::test]
 async fn verifier_rejects_a_referrer_whose_subject_is_another_image() {
-    let source = MemorySource::default()
-        .with_blob(SIMPLE_SIGNING_BLOB)
-        .with_referrer(REFERRER_SS_MANIFEST, COSIGN_SIGNATURE_ARTIFACT_TYPE);
+    // A store that lists, for OTHER_IMAGE, a referrer whose subject is IMAGE.
+    let mut source = MemorySource::default().with_blob(SIMPLE_SIGNING_BLOB);
+    source.add_referrer_for(
+        OTHER_IMAGE,
+        REFERRER_SS_MANIFEST,
+        COSIGN_SIGNATURE_ARTIFACT_TYPE,
+    );
     let reasons = rejection_reasons(verify_with(&[COSIGN_PUB], source, OTHER_IMAGE).await);
     assert!(matches!(
         reasons[..],
@@ -830,69 +1219,298 @@ async fn verifier_rejects_a_referrer_whose_subject_is_another_image() {
 
 #[tokio::test]
 async fn verifier_rejects_storage_bytes_that_do_not_match_their_digest() {
-    // A blob swapped under its digest (a corrupted or hostile store).
+    // A blob swapped under its digest, same length: the digest check catches it.
     let mut source = MemorySource::legacy();
     let digest = ManifestDigest::of_bytes(SIMPLE_SIGNING_BLOB).to_string();
     let mut swapped = SIMPLE_SIGNING_BLOB.to_vec();
-    swapped.push(b' ');
-    source.blobs.insert(digest, swapped);
+    swapped[0] = b' ';
+    source.blobs.insert(digest.clone(), swapped);
     let reasons = rejection_reasons(verify_with(&[COSIGN_PUB], source, IMAGE).await);
-    assert!(matches!(reasons[..], [SignatureError::MalformedPayload(_)]));
+    assert_eq!(reasons, vec![SignatureError::ContentMismatch { digest }]);
 
     // A referrer manifest swapped under its digest.
     let mut source = MemorySource::default()
         .with_blob(SIMPLE_SIGNING_BLOB)
         .with_referrer(REFERRER_SS_MANIFEST, COSIGN_SIGNATURE_ARTIFACT_TYPE);
-    let digest = source.referrers[0].digest.clone();
-    source
-        .manifests
-        .insert(digest, LEGACY_SIG_MANIFEST.to_vec());
+    let digest = source.referrers[IMAGE][0].digest.clone();
+    let mut swapped = REFERRER_SS_MANIFEST.to_vec();
+    swapped[0] = b' ';
+    source.manifests.insert(digest.clone(), swapped);
     let reasons = rejection_reasons(verify_with(&[COSIGN_PUB], source, IMAGE).await);
-    assert!(matches!(reasons[..], [SignatureError::MalformedPayload(_)]));
+    assert_eq!(reasons, vec![SignatureError::ContentMismatch { digest }]);
+}
+
+#[tokio::test]
+async fn layer_descriptor_sizes_are_enforced() {
+    let cases: Vec<(&str, serde_json::Value, ExpectedError)> = vec![
+        (
+            "size mismatch",
+            {
+                let mut layer = valid_layer();
+                layer["size"] = (SIMPLE_SIGNING_BLOB.len() + 1).into();
+                layer
+            },
+            |e| matches!(e, SignatureError::ContentMismatch { .. }),
+        ),
+        (
+            "oversize",
+            {
+                let mut layer = valid_layer();
+                layer["size"] = (MAX_PAYLOAD_BYTES + 1).into();
+                layer
+            },
+            |e| matches!(e, SignatureError::PayloadTooLarge { .. }),
+        ),
+        (
+            "missing size",
+            {
+                let mut layer = valid_layer();
+                layer.as_object_mut().unwrap().remove("size");
+                layer
+            },
+            |e| matches!(e, SignatureError::MalformedPayload(_)),
+        ),
+    ];
+    for (name, layer, expected) in cases {
+        let mut source = MemorySource::default().with_blob(SIMPLE_SIGNING_BLOB);
+        source.set_legacy_tag(&manifest_with(vec![layer], None));
+        let reasons = rejection_reasons(verify_with(&[COSIGN_PUB], source, IMAGE).await);
+        assert!(
+            reasons.len() == 1 && expected(&reasons[0]),
+            "{name}: {reasons:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_oversized_signature_manifest_is_refused() {
+    // Valid JSON padded past the limit. The source returns only the first
+    // max_bytes + 1 bytes, which are refused without being hashed.
+    let mut manifest = manifest_with(vec![valid_layer()], None);
+    manifest.resize(MAX_MANIFEST_BYTES + 10, b' ');
+    let mut source = MemorySource::default().with_blob(SIMPLE_SIGNING_BLOB);
+    source.set_legacy_tag(&manifest);
+    let reasons = rejection_reasons(verify_with(&[COSIGN_PUB], source, IMAGE).await);
+    assert_eq!(
+        reasons,
+        vec![SignatureError::PayloadTooLarge {
+            len: MAX_MANIFEST_BYTES + 1,
+            max: MAX_MANIFEST_BYTES
+        }]
+    );
+
+    // A referrer whose listed size is over the limit is not fetched.
+    let mut source = MemorySource::bundle();
+    source.referrers.get_mut(IMAGE).unwrap()[0].size = (MAX_MANIFEST_BYTES + 1) as u64;
+    let reasons = rejection_reasons(verify_with(&[COSIGN_PUB], source, IMAGE).await);
+    assert!(matches!(
+        reasons[..],
+        [SignatureError::PayloadTooLarge { .. }]
+    ));
 }
 
 #[tokio::test]
 async fn verifier_rejects_malformed_signature_manifests() {
-    let mut cases: Vec<MemorySource> = Vec::new();
-    // Not JSON.
-    let mut source = MemorySource::default();
-    source
-        .tags
-        .insert(image().legacy_signature_tag(), b"{".to_vec());
-    cases.push(source);
-    // No simple-signing layer.
-    let mut source = MemorySource::default();
-    source.tags.insert(
-        image().legacy_signature_tag(),
-        br#"{"schemaVersion":2,"layers":[]}"#.to_vec(),
-    );
-    cases.push(source);
-    // A simple-signing layer without the signature annotation.
-    let manifest = serde_json::to_vec(&serde_json::json!({
-        "schemaVersion": 2,
-        "layers": [{
-            "mediaType": SIMPLE_SIGNING_MEDIA_TYPE,
-            "digest": ManifestDigest::of_bytes(SIMPLE_SIGNING_BLOB).to_string(),
-            "size": SIMPLE_SIGNING_BLOB.len(),
-        }],
-    }))
-    .unwrap();
-    let mut source = MemorySource::default().with_blob(SIMPLE_SIGNING_BLOB);
-    source.tags.insert(image().legacy_signature_tag(), manifest);
-    cases.push(source);
-    // The payload blob is missing.
-    let mut source = MemorySource::default();
-    source
-        .tags
-        .insert(image().legacy_signature_tag(), LEGACY_SIG_MANIFEST.to_vec());
-    cases.push(source);
-
-    for source in cases {
+    let layer_without_annotation = manifest_with(vec![ss_layer(SIMPLE_SIGNING_BLOB, None)], None);
+    let cases: Vec<(&str, Vec<u8>, ExpectedError)> = vec![
+        ("not JSON", b"{".to_vec(), |e| {
+            matches!(e, SignatureError::MalformedPayload(_))
+        }),
+        (
+            "no simple-signing layer",
+            br#"{"schemaVersion":2,"layers":[]}"#.to_vec(),
+            |e| matches!(e, SignatureError::MalformedPayload(_)),
+        ),
+        ("no signature annotation", layer_without_annotation, |e| {
+            matches!(e, SignatureError::MalformedSignature(_))
+        }),
+        (
+            "layer digest is not sha256",
+            manifest_with(
+                vec![serde_json::json!({
+                    "mediaType": SIMPLE_SIGNING_MEDIA_TYPE,
+                    "digest": "md5:\n\u{1b}[31mhostile",
+                    "size": 10,
+                    "annotations": {SIGNATURE_ANNOTATION: legacy_signature_b64()},
+                })],
+                None,
+            ),
+            |e| matches!(e, SignatureError::MalformedPayload(m) if !m.contains("hostile")),
+        ),
+    ];
+    for (name, manifest, expected) in cases {
+        let mut source = MemorySource::default().with_blob(SIMPLE_SIGNING_BLOB);
+        source.set_legacy_tag(&manifest);
         let result = verify_with(&[COSIGN_PUB], source, IMAGE).await;
+        let text = format!("{}", result.as_ref().unwrap_err());
+        assert!(!text.contains('\n'), "{name}: {text}");
+        let reasons = rejection_reasons(result);
         assert!(
-            matches!(result, Err(VerifyError::Rejected { .. })),
-            "{result:?}"
+            reasons.len() == 1 && expected(&reasons[0]),
+            "{name}: {reasons:?}"
         );
+    }
+}
+
+#[tokio::test]
+async fn listed_but_missing_objects_are_inconclusive() {
+    // The `.sig` manifest is there, its payload blob is not (yet).
+    let mut source = MemorySource::default();
+    source.set_legacy_tag(LEGACY_SIG_MANIFEST);
+    let reasons = inconclusive_reasons(verify_with(&[COSIGN_PUB], source, IMAGE).await);
+    assert!(
+        matches!(reasons[..], [SignatureError::Missing(_)]),
+        "{reasons:?}"
+    );
+
+    // A listed referrer whose manifest is not there.
+    let mut source = MemorySource::bundle();
+    source.manifests.clear();
+    let reasons = inconclusive_reasons(verify_with(&[COSIGN_PUB], source, IMAGE).await);
+    assert!(
+        matches!(reasons[..], [SignatureError::Missing(_)]),
+        "{reasons:?}"
+    );
+
+    // A missing blob next to a definite failure is still inconclusive.
+    let mut source = MemorySource::default();
+    source.set_legacy_tag(&manifest_with(
+        vec![ss_layer(SIMPLE_SIGNING_BLOB, None), valid_layer()],
+        None,
+    ));
+    let reasons = inconclusive_reasons(verify_with(&[COSIGN_PUB], source, IMAGE).await);
+    assert!(matches!(
+        reasons[..],
+        [
+            SignatureError::MalformedSignature(_),
+            SignatureError::Missing(_)
+        ]
+    ));
+}
+
+#[tokio::test]
+async fn cheap_junk_does_not_hide_a_valid_signature() {
+    // 120 junk layers that fail before any ECDSA check, then the real one.
+    let key = fresh_key();
+    let mut source = MemorySource::default().with_blob(SIMPLE_SIGNING_BLOB);
+    let mut layers = Vec::new();
+    for i in 0..40 {
+        let blob = format!("{{\"junk\":{i}}}").into_bytes();
+        source.add_blob(&blob);
+        layers.push(ss_layer(&blob, None));
+    }
+    for _ in 0..40 {
+        let payload = simple_signing_payload(OTHER_IMAGE, SS_TYPE);
+        source.add_blob(&payload);
+        layers.push(ss_layer(&payload, Some(&sign_b64(&key, &payload))));
+    }
+    for i in 0..40 {
+        let payload = simple_signing_payload(IMAGE, &format!("other type {i}"));
+        source.add_blob(&payload);
+        layers.push(ss_layer(&payload, Some(&sign_b64(&key, &payload))));
+    }
+    layers.push(valid_layer());
+    source.set_legacy_tag(&manifest_with(layers, None));
+    let verdict = verify_with(&[COSIGN_PUB], source, IMAGE).await.unwrap();
+    assert_eq!(verdict.layout, SignatureLayout::LegacyTag);
+}
+
+/// A legacy manifest of `count` layers, each a correct payload for IMAGE
+/// signed by an untrusted key: every one costs an ECDSA check.
+fn costly_flood(source: &mut MemorySource, count: usize) -> Vec<serde_json::Value> {
+    let untrusted = fresh_key();
+    (0..count)
+        .map(|i| {
+            let mut payload = simple_signing_payload(IMAGE, SS_TYPE);
+            // Distinct bytes per layer, same claims.
+            payload.extend(std::iter::repeat_n(b' ', i));
+            source.add_blob(&payload);
+            ss_layer(&payload, Some(&sign_b64(&untrusted, &payload)))
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_costly_flood_reaches_the_bound_and_is_inconclusive() {
+    let mut source = MemorySource::default().with_blob(SIMPLE_SIGNING_BLOB);
+    let mut layers = costly_flood(&mut source, MAX_SIGNATURE_CHECKS_PER_MANIFEST);
+    layers.push(valid_layer());
+    source.set_legacy_tag(&manifest_with(layers, None));
+    let result = verify_with(&[COSIGN_PUB], source, IMAGE).await;
+    match &result {
+        Err(VerifyError::Inconclusive {
+            failures,
+            more_failures,
+            ..
+        }) => {
+            assert_eq!(failures.len(), MAX_RECORDED_FAILURES);
+            assert_eq!(
+                *more_failures,
+                MAX_SIGNATURE_CHECKS_PER_MANIFEST + 1 - MAX_RECORDED_FAILURES
+            );
+            assert!(result.as_ref().unwrap_err().is_retryable());
+            assert!(result.as_ref().unwrap_err().to_string().contains("more"));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_flooded_sig_tag_does_not_use_up_the_referrers_budget() {
+    let mut source = MemorySource::bundle();
+    let layers = costly_flood(&mut source, MAX_SIGNATURE_CHECKS_PER_MANIFEST + 5);
+    source.set_legacy_tag(&manifest_with(layers, None));
+    let verdict = verify_with(&[COSIGN_PUB], source, IMAGE).await.unwrap();
+    assert_eq!(verdict.layout, SignatureLayout::ReferrerSigstoreBundle);
+}
+
+#[tokio::test]
+async fn an_untrusted_legacy_signature_then_a_valid_referrer_verifies() {
+    let mut source = MemorySource::bundle();
+    let layers = costly_flood(&mut source, 1);
+    source.set_legacy_tag(&manifest_with(layers, None));
+    let verdict = verify_with(&[COSIGN_PUB], source, IMAGE).await.unwrap();
+    assert_eq!(verdict.layout, SignatureLayout::ReferrerSigstoreBundle);
+}
+
+fn junk_referrer(i: usize) -> ReferrerDescriptor {
+    ReferrerDescriptor {
+        digest: format!("junk-{i}"),
+        size: 10,
+        artifact_type: Some(COSIGN_SIGNATURE_ARTIFACT_TYPE.to_string()),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn a_referrer_flood_is_bounded() {
+    // Junk referrers, then the valid bundle: within the bound it is found.
+    let mut source = MemorySource::default().with_blob(BUNDLE_BLOB);
+    source.referrers.insert(
+        IMAGE.to_string(),
+        (0..MAX_REFERRERS - 1).map(junk_referrer).collect(),
+    );
+    source.add_referrer_for(IMAGE, BUNDLE_MANIFEST, SIGSTORE_BUNDLE_V03_MEDIA_TYPE);
+    assert!(verify_with(&[COSIGN_PUB], source, IMAGE).await.is_ok());
+
+    // Past the bound, the search stops and says so: inconclusive, held.
+    let mut source = MemorySource::default().with_blob(BUNDLE_BLOB);
+    source.referrers.insert(
+        IMAGE.to_string(),
+        (0..MAX_REFERRERS).map(junk_referrer).collect(),
+    );
+    source.add_referrer_for(IMAGE, BUNDLE_MANIFEST, SIGSTORE_BUNDLE_V03_MEDIA_TYPE);
+    let result = verify_with(&[COSIGN_PUB], source, IMAGE).await;
+    match result {
+        Err(VerifyError::Inconclusive {
+            failures,
+            more_failures,
+            ..
+        }) => {
+            assert_eq!(failures.len(), MAX_RECORDED_FAILURES);
+            assert_eq!(more_failures, MAX_REFERRERS + 1 - MAX_RECORDED_FAILURES);
+        }
+        other => panic!("{other:?}"),
     }
 }
 
@@ -929,12 +1547,8 @@ async fn verifier_with_an_unavailable_trust_root_fails_retryably() {
 #[tokio::test]
 async fn one_bad_signature_does_not_hide_a_good_one() {
     // A junk signature tag plus a valid bundle referrer: valid.
-    let mut source = MemorySource::default()
-        .with_blob(BUNDLE_BLOB)
-        .with_referrer(BUNDLE_MANIFEST, SIGSTORE_BUNDLE_V03_MEDIA_TYPE);
-    source
-        .tags
-        .insert(image().legacy_signature_tag(), b"{".to_vec());
+    let mut source = MemorySource::bundle();
+    source.set_legacy_tag(b"{");
     let verdict = verify_with(&[COSIGN_PUB], source, IMAGE).await.unwrap();
     assert_eq!(verdict.layout, SignatureLayout::ReferrerSigstoreBundle);
 }
