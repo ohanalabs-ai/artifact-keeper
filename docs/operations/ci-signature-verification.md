@@ -89,12 +89,13 @@ The verifier fails closed. Each outcome is a typed `VerifyError`, and none of th
 A retryable error maps to 503 for a caller and the image stays held; every other error is a definite rejection
 (422). Neither one releases the image.
 
-One valid signature is enough. Within the bounds below, invalid signatures do not hide a valid one, whatever
-their number. Cheap rejections (a missing annotation, an undecodable signature, a payload naming another digest or
-type, a size or digest mismatch) are free. Signatures that need an ECDSA check (a well-formed signature over a
-correct payload, made by an untrusted key) use the signature budget. Signature artifacts are writable by anyone
-who may push to the repository, so if the budget runs out before the valid signature is reached, the result is
-`Inconclusive`, never a rejection and never a release.
+One valid signature is enough, and invalid signatures next to it never turn it into a rejection. They can keep it
+out of reach, though. Cheap rejections (a missing annotation, an undecodable signature, a payload naming another
+digest or type, a size or digest mismatch) use no ECDSA check, but each still counts against the layer, referrer and
+byte bounds below. A well-formed signature over a correct payload made by an untrusted key also uses an ECDSA
+check, and such a signature costs a pusher nothing to make. Signature artifacts are writable by anyone who may
+push to the repository, so when any bound is reached before the valid signature, the search stops and the result
+is `Inconclusive`: retryable, the image stays held. It is never a rejection and never a release.
 
 ## Bounds
 
@@ -107,13 +108,51 @@ who may push to the repository, so if the budget runs out before the valid signa
 | ECDSA checks per signature manifest | 64 (`MAX_SIGNATURE_CHECKS_PER_MANIFEST`), so a flooded `.sig` tag cannot use up the referrers' budget |
 | ECDSA checks per image | 512 (`MAX_SIGNATURE_CHECKS`); each check tries every trusted key |
 | DSSE signatures tried per envelope | 16 (`payload::MAX_ENVELOPE_SIGNATURES`) |
-| Failures kept in an error | 32 (`MAX_RECORDED_FAILURES`); the rest are counted in `more_failures` |
+| Bytes read from storage per image (signature manifests and blobs) | 16 MiB (`MAX_BYTES_READ`), so at most 64 full-size payloads or thousands of real ones |
+| Signature layers examined per image, cheap rejections included | 1024 (`MAX_LAYERS_PER_IMAGE`) |
+| Failures kept in an error | 32 (`MAX_RECORDED_FAILURES`); the rest are counted in `more_failures`, and the bound that stopped the search is always the last one shown |
 
-Sizes are checked before any byte is hashed or parsed. The `SignatureSource` methods take a `max_bytes` (or
+Within one verification, each blob digest is read, size-checked and hashed at most once, and its parsed payload or
+bundle is kept. Layers that repeat a blob cost no further read. A payload with the same signature, or a bundle,
+that already failed every trusted key is not checked again. So the worst case of one verification is bounded by
+the byte and layer budgets, not by referrers × layers × payload size.
+
+Sizes are checked before any byte is hashed or parsed. Every descriptor must state its size: a layer without
+`size`, or a `ReferrerDescriptor` whose `size` is `None`, is refused. An adapter must never fill in 0 for a size it
+does not know. The `SignatureSource` methods take a `max_bytes` (or
 `max_entries`), so an adapter can stop reading early: for a larger object it may return the first `max_bytes + 1`
 bytes, which are refused as too large. Every string taken from registry content that appears in an error (a
 payload field, a media type, a parser message) is cut to 120 characters, with characters outside printable ASCII
 replaced by `?`. Failure locations name only the `.sig` tag, validated digests and positions.
+
+## Obligations of the storage adapter (phase 2)
+
+The `SignatureSource` that the OCI storage implements must:
+
+- **List referrers in a stable, defender-safe order:** oldest first, by the time the referrer was pushed, with ties
+  broken by digest. A signature CI pushed right after the image is then reached before junk pushed later, and
+  two checks of the same image examine the same candidates.
+- **Never cut the referrers list short silently.** Return every referrer up to `max_entries` (the verifier asks for
+  one more than it examines, to detect a longer list). If the storage cannot list them all, for example because a
+  page fails, return `SourceError` rather than a partial list. A short list is undetectable, and `Rejected` means
+  "every signature was examined".
+- **Return `None` only for an object that does not exist.** A storage error is `SourceError`, which is retryable.
+- **Fill in every descriptor `size`** from the stored manifest, and honour `max_bytes` (it may stop reading at
+  `max_bytes + 1`).
+
+### Remaining risk: a flood keeps an image held
+
+The bounds stop a pusher from making a verification expensive, but not from making it inconclusive. Ways to do
+that include:
+
+- filling a signature manifest with 64 well-formed signatures from an untrusted key ahead of the real one;
+- pushing enough referrers to use up the per-image budgets;
+- listing a blob that never arrives.
+
+The result is `Inconclusive`: the image stays held, which is retryable and visible, and is never released. This is
+an availability problem, not a false accept. It can only be closed by who may push, which is the staging push
+restriction: staging repositories writable only by the CI publish identity, never by humans. A legacy `.sig` tag
+is also mutable, so a pusher can replace it; prefer the referrer layout in the release lane.
 
 ## Test fixtures
 
