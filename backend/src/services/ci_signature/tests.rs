@@ -23,7 +23,8 @@ use super::payload::{
     SIGSTORE_BUNDLE_V03_MEDIA_TYPE, SIMPLE_SIGNING_MEDIA_TYPE,
 };
 use super::verifier::{
-    MAX_MANIFEST_BYTES, MAX_RECORDED_FAILURES, MAX_REFERRERS, MAX_SIGNATURE_CHECKS_PER_MANIFEST,
+    MAX_BYTES_READ, MAX_LAYERS_PER_IMAGE, MAX_MANIFEST_BYTES, MAX_RECORDED_FAILURES, MAX_REFERRERS,
+    MAX_SIGNATURE_CHECKS_PER_MANIFEST,
 };
 use super::*;
 
@@ -195,6 +196,8 @@ struct MemorySource {
     unavailable: bool,
     /// The `max_entries` of the last `referrers` call.
     asked_referrers: Mutex<Option<usize>>,
+    /// How many times each blob digest was read.
+    blob_reads: Mutex<HashMap<String, usize>>,
 }
 
 impl MemorySource {
@@ -234,7 +237,7 @@ impl MemorySource {
             .or_default()
             .push(ReferrerDescriptor {
                 digest,
-                size: manifest.len() as u64,
+                size: Some(manifest.len() as u64),
                 artifact_type: Some(artifact_type.to_string()),
                 ..Default::default()
             });
@@ -309,6 +312,12 @@ impl SignatureSource for MemorySource {
     ) -> Result<Option<Vec<u8>>, SourceError> {
         self.check()?;
         assert_eq!(repo, REPO);
+        *self
+            .blob_reads
+            .lock()
+            .unwrap()
+            .entry(digest.to_string())
+            .or_default() += 1;
         Ok(Self::capped(self.blobs.get(digest.as_str()), max_bytes))
     }
 }
@@ -1130,13 +1139,13 @@ async fn referrers_of_unknown_artifact_types_are_not_signatures() {
         vec![
             ReferrerDescriptor {
                 digest: OTHER_IMAGE.to_string(),
-                size: 10,
+                size: Some(10),
                 artifact_type: Some("application/spdx+json".to_string()),
                 ..Default::default()
             },
             ReferrerDescriptor {
                 digest: OTHER_IMAGE.to_string(),
-                size: 10,
+                size: Some(10),
                 artifact_type: None,
                 ..Default::default()
             },
@@ -1156,7 +1165,7 @@ async fn attestation_bundles_are_skipped_by_their_predicate_annotation() {
         IMAGE.to_string(),
         vec![ReferrerDescriptor {
             digest: OTHER_IMAGE.to_string(),
-            size: 10,
+            size: Some(10),
             artifact_type: Some(SIGSTORE_BUNDLE_V03_MEDIA_TYPE.to_string()),
             annotations: [(
                 "dev.sigstore.bundle.predicateType".to_string(),
@@ -1301,7 +1310,7 @@ async fn an_oversized_signature_manifest_is_refused() {
 
     // A referrer whose listed size is over the limit is not fetched.
     let mut source = MemorySource::bundle();
-    source.referrers.get_mut(IMAGE).unwrap()[0].size = (MAX_MANIFEST_BYTES + 1) as u64;
+    source.referrers.get_mut(IMAGE).unwrap()[0].size = Some((MAX_MANIFEST_BYTES + 1) as u64);
     let reasons = rejection_reasons(verify_with(&[COSIGN_PUB], source, IMAGE).await);
     assert!(matches!(
         reasons[..],
@@ -1476,7 +1485,7 @@ async fn an_untrusted_legacy_signature_then_a_valid_referrer_verifies() {
 fn junk_referrer(i: usize) -> ReferrerDescriptor {
     ReferrerDescriptor {
         digest: format!("junk-{i}"),
-        size: 10,
+        size: Some(10),
         artifact_type: Some(COSIGN_SIGNATURE_ARTIFACT_TYPE.to_string()),
         ..Default::default()
     }
@@ -1509,6 +1518,11 @@ async fn a_referrer_flood_is_bounded() {
         }) => {
             assert_eq!(failures.len(), MAX_RECORDED_FAILURES);
             assert_eq!(more_failures, MAX_REFERRERS + 1 - MAX_RECORDED_FAILURES);
+            // The bound that stopped the search is shown even past the cap.
+            assert_eq!(
+                failures.last().unwrap().error,
+                SignatureError::CandidateLimit("referrers per image")
+            );
         }
         other => panic!("{other:?}"),
     }
@@ -1551,4 +1565,159 @@ async fn one_bad_signature_does_not_hide_a_good_one() {
     source.set_legacy_tag(b"{");
     let verdict = verify_with(&[COSIGN_PUB], source, IMAGE).await.unwrap();
     assert_eq!(verdict.layout, SignatureLayout::ReferrerSigstoreBundle);
+}
+
+/// The bound recorded last in an inconclusive result.
+fn stopping_bound(result: Result<Verdict, VerifyError>) -> SignatureError {
+    inconclusive_reasons(result).pop().unwrap()
+}
+
+#[tokio::test]
+async fn a_repeated_blob_digest_is_read_and_checked_once() {
+    let key = fresh_key();
+    let mut source = MemorySource::default().with_blob(SIMPLE_SIGNING_BLOB);
+    // 150 layers naming one payload for another image (a cheap reject).
+    let other = simple_signing_payload(OTHER_IMAGE, SS_TYPE);
+    source.add_blob(&other);
+    let mut layers = vec![ss_layer(&other, Some(&sign_b64(&key, &other))); 150];
+    // 100 layers repeating one correct payload with one untrusted signature:
+    // without the memo, 64 of them would use up the manifest's ECDSA budget.
+    let mut correct = simple_signing_payload(IMAGE, SS_TYPE);
+    correct.push(b' ');
+    source.add_blob(&correct);
+    let untrusted = sign_b64(&key, &correct);
+    layers.extend(vec![ss_layer(&correct, Some(&untrusted)); 100]);
+    layers.push(valid_layer());
+    source.set_legacy_tag(&manifest_with(layers, None));
+    let source = Arc::new(source);
+
+    let verdict = verify_source(&[COSIGN_PUB], source.clone(), IMAGE)
+        .await
+        .unwrap();
+    assert_eq!(verdict.layout, SignatureLayout::LegacyTag);
+    let reads = source.blob_reads.lock().unwrap();
+    for blob in [&other[..], &correct[..], SIMPLE_SIGNING_BLOB] {
+        assert_eq!(reads[ManifestDigest::of_bytes(blob).as_str()], 1);
+    }
+}
+
+#[tokio::test]
+async fn a_repeated_bundle_is_read_and_checked_once() {
+    // Two referrer manifests point at one bundle that no trusted key signed,
+    // then the real one: the repeat costs no read and no ECDSA check.
+    let key = fresh_key();
+    let bundle = signed_bundle(&key, &in_toto_statement(image().hex(), COSIGN_SIGN));
+    let layer = serde_json::json!({
+        "mediaType": SIGSTORE_BUNDLE_V03_MEDIA_TYPE,
+        "digest": ManifestDigest::of_bytes(&bundle).to_string(),
+        "size": bundle.len(),
+    });
+    let mut source = MemorySource::default().with_blob(&bundle);
+    for i in 0..2 {
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&manifest_with(vec![layer.clone()], Some(IMAGE))).unwrap();
+        manifest["annotations"] = serde_json::json!({ "n": i.to_string() });
+        source.add_referrer_for(
+            IMAGE,
+            &serde_json::to_vec(&manifest).unwrap(),
+            SIGSTORE_BUNDLE_V03_MEDIA_TYPE,
+        );
+    }
+    source.add_blob(BUNDLE_BLOB);
+    source.add_referrer_for(IMAGE, BUNDLE_MANIFEST, SIGSTORE_BUNDLE_V03_MEDIA_TYPE);
+    let source = Arc::new(source);
+    let verdict = verify_source(&[COSIGN_PUB], source.clone(), IMAGE)
+        .await
+        .unwrap();
+    assert_eq!(
+        verdict.signature_manifest,
+        ManifestDigest::of_bytes(BUNDLE_MANIFEST)
+    );
+    let reads = source.blob_reads.lock().unwrap();
+    assert_eq!(reads[ManifestDigest::of_bytes(&bundle).as_str()], 1);
+}
+
+#[tokio::test]
+async fn the_bytes_read_per_image_are_bounded() {
+    // Distinct near-full-size payloads for another image: cheap rejects, but
+    // each one must be read and hashed. Then the real signature.
+    let blob_len = 250 * 1024;
+    let count = MAX_BYTES_READ / blob_len + 2;
+    let mut source = MemorySource::default().with_blob(SIMPLE_SIGNING_BLOB);
+    let mut layers = Vec::new();
+    for i in 0..count {
+        let mut payload = simple_signing_payload(OTHER_IMAGE, SS_TYPE);
+        payload.resize(blob_len - i, b' ');
+        source.add_blob(&payload);
+        layers.push(ss_layer(&payload, Some(&legacy_signature_b64())));
+    }
+    layers.push(valid_layer());
+    source.set_legacy_tag(&manifest_with(layers, None));
+    let source = Arc::new(source);
+    let result = verify_source(&[COSIGN_PUB], source.clone(), IMAGE).await;
+    assert_eq!(
+        stopping_bound(result),
+        SignatureError::CandidateLimit("bytes read per image")
+    );
+    let reads = source.blob_reads.lock().unwrap();
+    assert!(reads.len() < count, "{} blobs read", reads.len());
+    assert!(reads.values().all(|n| *n == 1));
+    // The search stopped: the real signature's blob was never read.
+    assert!(!reads.contains_key(ManifestDigest::of_bytes(SIMPLE_SIGNING_BLOB).as_str()));
+}
+
+/// Referrer manifests of `per_manifest` cheap junk layers each.
+fn junk_layer_referrers(source: &mut MemorySource, manifests: usize, per_manifest: usize) {
+    for m in 0..manifests {
+        let layers = (0..per_manifest)
+            .map(|i| ss_layer(format!("junk {m} {i}").as_bytes(), None))
+            .collect();
+        source.add_referrer_for(
+            IMAGE,
+            &manifest_with(layers, Some(IMAGE)),
+            COSIGN_SIGNATURE_ARTIFACT_TYPE,
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_layers_examined_per_image_are_bounded() {
+    let per_manifest = 250;
+    // Past the bound: the search stops before the real bundle.
+    let mut source = MemorySource::default().with_blob(BUNDLE_BLOB);
+    junk_layer_referrers(
+        &mut source,
+        MAX_LAYERS_PER_IMAGE / per_manifest + 1,
+        per_manifest,
+    );
+    source.add_referrer_for(IMAGE, BUNDLE_MANIFEST, SIGSTORE_BUNDLE_V03_MEDIA_TYPE);
+    let result = verify_with(&[COSIGN_PUB], source, IMAGE).await;
+    assert_eq!(
+        stopping_bound(result),
+        SignatureError::CandidateLimit("layers per image")
+    );
+
+    // Under the bound, the real bundle is found.
+    let mut source = MemorySource::default().with_blob(BUNDLE_BLOB);
+    junk_layer_referrers(
+        &mut source,
+        MAX_LAYERS_PER_IMAGE / per_manifest,
+        per_manifest,
+    );
+    source.add_referrer_for(IMAGE, BUNDLE_MANIFEST, SIGSTORE_BUNDLE_V03_MEDIA_TYPE);
+    assert!(verify_with(&[COSIGN_PUB], source, IMAGE).await.is_ok());
+}
+
+#[tokio::test]
+async fn a_referrer_without_a_size_is_refused_not_read_as_zero() {
+    let mut source = MemorySource::bundle();
+    source.referrers.get_mut(IMAGE).unwrap()[0].size = None;
+    let reasons = rejection_reasons(verify_with(&[COSIGN_PUB], source, IMAGE).await);
+    assert!(
+        matches!(reasons[..], [SignatureError::MalformedPayload(ref m)] if m.contains("no size")),
+        "{reasons:?}"
+    );
+    // A default descriptor has no size either, so an adapter that forgets to
+    // fill it in cannot produce 0.
+    assert_eq!(ReferrerDescriptor::default().size, None);
 }

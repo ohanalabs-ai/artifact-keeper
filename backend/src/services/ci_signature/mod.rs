@@ -27,12 +27,16 @@
 //!
 //! Signature artifacts are writable by anyone who may push to the
 //! repository, so the search is bounded (the `MAX_*` constants in
-//! [`verifier`] and [`payload`]). Cheap rejections (a missing annotation, a
-//! payload naming another digest or type) do not use the ECDSA budget, so
-//! junk signatures of that kind cannot hide a valid one. When a bound is
-//! reached, or a listed object is missing from storage, and nothing verified,
-//! the result is [`VerifyError::Inconclusive`] (retryable: the image stays
-//! held), not a definite rejection.
+//! [`verifier`] and [`payload`]): bytes read and layers examined per image,
+//! referrers, layers and ECDSA checks per manifest and per image. Cheap
+//! rejections (a missing annotation, a payload naming another digest or type)
+//! do not use the ECDSA budget, but they do count against the byte, layer
+//! and referrer bounds, and well-formed signatures from an untrusted key use
+//! the ECDSA budget. So a pusher can keep a valid signature out of reach.
+//! It can never get an image accepted that way: when a bound is reached, or
+//! a listed object is missing from storage, and nothing verified, the result
+//! is [`VerifyError::Inconclusive`] (retryable: the image stays held), not a
+//! definite rejection and not a release.
 //!
 //! Only key-based verification is done here: the trusted CI key is the trust
 //! anchor, so transparency-log entries, certificates and timestamps in a
