@@ -1141,7 +1141,13 @@ const FROZEN_HISTORY: (usize, u64) = (334, 0x06ff1f16d1b27693);
 /// Reviewed false positives of [`contract_statements`] from
 /// [`CONTRACT_RULE_FROM`] on: `(file, why it is backward compatible)`. An entry
 /// whose file no longer has a finding fails the gate.
-const CONTRACT_ALLOWLIST: &[(&str, &str)] = &[];
+const CONTRACT_ALLOWLIST: &[(&str, &str)] = &[(
+    "509_signing_keys_kms_provider.sql",
+    "the CHECK only constrains rows whose provider is not 'local' or that lack \
+     private_key_enc: the previous release writes neither (provider defaults to \
+     'local' and its INSERTs always carry private_key_enc), so every write it makes \
+     still passes; signing_keys is not a HOT_TABLES entry",
+)];
 
 /// Migrations before [`CONTRACT_RULE_FROM`] that contract the schema, as
 /// `(file, what it contracts)`. They are history: each shipped in a release

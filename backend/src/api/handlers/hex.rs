@@ -100,13 +100,19 @@ async fn signed_registry_response(
             )
                 .into_response()
         })?;
-    let signature = signing_svc.sign_hex_registry(&key, &payload).map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            crate::api::handlers::internal_err_message("Failed to sign hex registry resource", &e),
-        )
-            .into_response()
-    })?;
+    let signature = signing_svc
+        .sign_hex_registry(&key, &payload)
+        .await
+        .map_err(|e| {
+            (
+                crate::api::handlers::signing::signing_failure_status(&e),
+                crate::api::handlers::internal_err_message(
+                    "Failed to sign hex registry resource",
+                    &e,
+                ),
+            )
+                .into_response()
+        })?;
     let body = hex_registry::signed_gzip(payload, signature).map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,

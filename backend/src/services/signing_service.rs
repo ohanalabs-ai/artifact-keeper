@@ -7,7 +7,12 @@ use crate::error::{AppError, Result};
 use crate::models::signing_key::{
     RepositorySigningConfig, SigningKey, SigningKeyPublic, SigningKeyTrustAttestation,
 };
+use crate::models::signing_key::{PROVIDER_LOCAL, PROVIDER_VAULT_TRANSIT};
 use crate::services::encryption::CredentialEncryption;
+use crate::services::signing_backend::{
+    digest_for, installed_vault_transit, local_private_material, parse_kms_uri,
+    vault_not_configured, LocalBackend, SigningBackend, VaultTransitBackend, KMS_URI_SCHEME,
+};
 use chrono::{DateTime, Duration, SubsecRound, Utc};
 use pgp::composed::cleartext::CleartextSignedMessage;
 use pgp::composed::key::{KeyType, SecretKeyParamsBuilder};
@@ -17,12 +22,11 @@ use pgp::crypto::public_key::PublicKeyAlgorithm;
 use pgp::packet::{SignatureConfig, SignatureType, Subpacket, SubpacketData};
 use pgp::types::{KeyVersion, PublicKeyTrait, PublicParams};
 use pgp::ArmorOptions;
-use rsa::pkcs1v15::SigningKey as RsaSigningKey;
-use rsa::pkcs8::{DecodePrivateKey, EncodePrivateKey, EncodePublicKey};
-use rsa::signature::{SignatureEncoding, Signer};
+use rsa::pkcs8::{DecodePrivateKey, DecodePublicKey, EncodePrivateKey, EncodePublicKey};
 use rsa::{RsaPrivateKey, RsaPublicKey};
-use sha2::{Digest, Sha256, Sha512};
+use sha2::{Digest, Sha256};
 use sqlx::PgPool;
+use std::sync::Arc;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -986,6 +990,10 @@ pub struct SigningService {
     /// Overlap window, in seconds, applied when this service rotates a key
     /// (#1329). See [`rotation_overlap_end`].
     rotation_overlap_seconds: u64,
+    /// Signs `provider = 'vault_transit'` keys. `None` when
+    /// `SIGNING_VAULT_ADDR` is unset: such a key then answers 503, and is
+    /// never signed any other way.
+    vault: Option<Arc<VaultTransitBackend>>,
 }
 
 /// Result of a deliberate per-artifact signing action (#2535). The signature
@@ -1008,6 +1016,18 @@ pub struct CreateKeyRequest {
     pub algorithm: String,
     pub uid_name: Option<String>,
     pub uid_email: Option<String>,
+    pub created_by: Option<Uuid>,
+}
+
+/// Request to register a Vault Transit key version as a signing key
+///. Keeper never holds its private half.
+pub struct RegisterVaultTransitKeyRequest {
+    pub repository_id: Option<Uuid>,
+    pub name: String,
+    /// `hashivault://<transit key name>`.
+    pub kms_uri: String,
+    /// The Transit key version to pin; `None` for the key's latest version.
+    pub kms_key_version: Option<i32>,
     pub created_by: Option<Uuid>,
 }
 
@@ -1049,10 +1069,17 @@ struct GeneratedKeyMaterial {
     /// Normalized key family (`gpg` / `rsa` / `ed25519`).
     key_type: String,
     public_key_pem: String,
-    /// Private key, already encrypted for at-rest storage.
-    private_key_enc: Vec<u8>,
+    /// Private key, already encrypted for at-rest storage. `None` for a key
+    /// held by a KMS.
+    private_key_enc: Option<Vec<u8>>,
     fingerprint: String,
     key_id: String,
+    /// `signing_keys.provider`.
+    provider: &'static str,
+    /// `hashivault://<key>` for a `vault_transit` key.
+    kms_uri: Option<String>,
+    /// The pinned Transit key version for a `vault_transit` key.
+    kms_key_version: Option<i32>,
 }
 
 impl SigningService {
@@ -1063,7 +1090,20 @@ impl SigningService {
             // No expiry unless a call site opts in — see the field docs.
             signature_expiry_seconds: 0,
             rotation_overlap_seconds: DEFAULT_ROTATION_OVERLAP_SECONDS,
+            vault: installed_vault_transit(),
         }
+    }
+
+    /// Sign `vault_transit` keys with `vault` instead of the process-wide
+    /// backend installed at startup (tests, and `None` to switch it off).
+    pub fn with_vault_transit(mut self, vault: Option<Arc<VaultTransitBackend>>) -> Self {
+        self.vault = vault;
+        self
+    }
+
+    /// The Vault Transit backend, or the fail-closed 503.
+    fn vault_backend(&self) -> Result<&VaultTransitBackend> {
+        self.vault.as_deref().ok_or_else(vault_not_configured)
     }
 
     /// Set the overlap window [`Self::rotate_key`] stamps on the predecessor
@@ -1102,7 +1142,15 @@ impl SigningService {
         // fast INSERT. Split out so `rotate_key` can run the INSERT inside a
         // transaction without holding a DB lock across keygen.
         let material = self.generate_key_material(&req).await?;
+        self.store_new_key(req, material).await
+    }
 
+    /// Insert `material` as a new active key with no predecessor, and audit it.
+    async fn store_new_key(
+        &self,
+        req: CreateKeyRequest,
+        material: GeneratedKeyMaterial,
+    ) -> Result<SigningKeyPublic> {
         let id = Uuid::new_v4();
         let now = Utc::now();
 
@@ -1127,6 +1175,9 @@ impl SigningService {
             is_active: true,
             created_at: now,
             last_used_at: None,
+            provider: material.provider.to_string(),
+            kms_uri: material.kms_uri,
+            kms_key_version: material.kms_key_version,
         })
     }
 
@@ -1158,9 +1209,12 @@ impl SigningService {
         Ok(GeneratedKeyMaterial {
             key_type,
             public_key_pem: public_key_out,
-            private_key_enc,
+            private_key_enc: Some(private_key_enc),
             fingerprint,
             key_id,
+            provider: PROVIDER_LOCAL,
+            kms_uri: None,
+            kms_key_version: None,
         })
     }
 
@@ -1183,8 +1237,9 @@ impl SigningService {
             r#"
             INSERT INTO signing_keys (id, repository_id, name, key_type, fingerprint, key_id,
                 public_key_pem, private_key_enc, algorithm, uid_name, uid_email, is_active,
-                created_at, created_by, rotated_from)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+                created_at, created_by, rotated_from, provider, kms_uri, kms_key_version)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17,
+                $18)
             "#,
             id,
             req.repository_id,
@@ -1201,6 +1256,9 @@ impl SigningService {
             now,
             req.created_by,
             rotated_from,
+            material.provider,
+            material.kms_uri,
+            material.kms_key_version,
         )
         .execute(exec)
         .await?;
@@ -1646,7 +1704,7 @@ created_at:{created_at}\n",
             None => return Ok(None),
         };
 
-        let signature = self.sign_with_key_digest(&key, data, digest)?;
+        let signature = self.sign_with_key_digest(&key, data, digest).await?;
 
         // Update last_used_at
         sqlx::query!(
@@ -1696,7 +1754,7 @@ created_at:{created_at}\n",
             let armored = self.sign_openpgp_detached_with_key(&key, content).await?;
             (armored.into_bytes(), format!("openpgp:{}", key.algorithm))
         } else {
-            let sig = self.sign_with_key(&key, content)?;
+            let sig = self.sign_with_key(&key, content).await?;
             (sig, format!("rsa-pkcs1v15-sha256:{}", key.algorithm))
         };
 
@@ -1773,55 +1831,44 @@ created_at:{created_at}\n",
     /// the Debian/Conda metadata default.
     ///
     /// Key material handling (zeroization, #1328) lives in
-    /// [`SigningService::load_rsa_private_key`].
-    pub fn sign_with_key(&self, key: &SigningKey, data: &[u8]) -> Result<Vec<u8>> {
+    /// [`LocalBackend::load_rsa_private_key`]; a `vault_transit` key signs
+    /// through Vault.
+    pub async fn sign_with_key(&self, key: &SigningKey, data: &[u8]) -> Result<Vec<u8>> {
         self.sign_with_key_digest(key, data, RsaDigest::Sha256)
-    }
-
-    /// Decrypt and parse `key`'s RSA private half.
-    ///
-    /// The decrypted PEM bytes are held in a `Zeroizing<Vec<u8>>` so the
-    /// plaintext private-key material is wiped from memory when the buffer
-    /// drops, rather than waiting for the allocator to reuse the slot
-    /// (artifact-keeper #1328). The returned `RsaPrivateKey` already
-    /// implements `ZeroizeOnDrop` upstream in the `rsa` crate, so it
-    /// self-cleans when the caller drops it.
-    ///
-    /// Single source for every RSA signing path so the zeroization discipline
-    /// cannot drift between them.
-    fn load_rsa_private_key(&self, key: &SigningKey) -> Result<RsaPrivateKey> {
-        let private_pem: Zeroizing<Vec<u8>> =
-            Zeroizing::new(self.encryption.decrypt(&key.private_key_enc).map_err(|e| {
-                AppError::Internal(format!("Failed to decrypt private key: {}", e))
-            })?);
-
-        RsaPrivateKey::from_pkcs8_pem(
-            std::str::from_utf8(&private_pem)
-                .map_err(|e| AppError::Internal(format!("Invalid UTF-8 in key: {}", e)))?,
-        )
-        .map_err(|e| AppError::Internal(format!("Failed to parse private key: {}", e)))
+            .await
     }
 
     /// Sign `data` with `key` using RSA PKCS#1 v1.5 over `digest`.
     ///
     /// The digest is a parameter rather than a constant because the verifying
-    /// client fixes it per format — see [`RsaDigest`].
-    pub fn sign_with_key_digest(
+    /// client fixes it per format — see [`RsaDigest`]. The data is hashed here
+    /// and only the digest reaches the key's [`SigningBackend`], chosen by
+    /// `signing_keys.provider`: the local key, or Vault Transit. A
+    /// `vault_transit` key never falls back to a local key: with Vault
+    /// unconfigured, unreachable or refusing, this is a 503.
+    pub async fn sign_with_key_digest(
         &self,
         key: &SigningKey,
         data: &[u8],
         digest: RsaDigest,
     ) -> Result<Vec<u8>> {
-        let private_key = self.load_rsa_private_key(key)?;
-        let signature = match digest {
-            RsaDigest::Sha256 => RsaSigningKey::<Sha256>::new(private_key)
-                .sign(data)
-                .to_bytes(),
-            RsaDigest::Sha512 => RsaSigningKey::<Sha512>::new(private_key)
-                .sign(data)
-                .to_bytes(),
-        };
-        Ok(signature.to_vec())
+        let hashed = digest_for(digest, data);
+        match key.provider.as_str() {
+            PROVIDER_LOCAL => {
+                LocalBackend::new(&self.encryption)
+                    .sign_digest(key, &hashed, digest)
+                    .await
+            }
+            PROVIDER_VAULT_TRANSIT => {
+                self.vault_backend()?
+                    .sign_digest(key, &hashed, digest)
+                    .await
+            }
+            other => Err(AppError::Internal(format!(
+                "Signing key {} has unknown provider {other}",
+                key.id
+            ))),
+        }
     }
 
     /// Sign hex registry bytes with `key`: RSA PKCS#1 v1.5, **SHA-512** digest.
@@ -1832,8 +1879,9 @@ created_at:{created_at}\n",
     /// [`SigningService::sign_with_key`], which signs with SHA-256 for the
     /// Debian/Conda metadata paths: a SHA-256 signature is well-formed but the
     /// hex client rejects it.
-    pub fn sign_hex_registry(&self, key: &SigningKey, data: &[u8]) -> Result<Vec<u8>> {
+    pub async fn sign_hex_registry(&self, key: &SigningKey, data: &[u8]) -> Result<Vec<u8>> {
         self.sign_with_key_digest(key, data, RsaDigest::Sha512)
+            .await
     }
 
     /// Look up a repository's dedicated hex registry key, if it has one.
@@ -2027,10 +2075,11 @@ created_at:{created_at}\n",
             ));
         }
 
-        let private_key: Zeroizing<Vec<u8>> =
-            Zeroizing::new(self.encryption.decrypt(&key.private_key_enc).map_err(|e| {
-                AppError::Internal(format!("Failed to decrypt private key: {}", e))
-            })?);
+        let private_key: Zeroizing<Vec<u8>> = Zeroizing::new(
+            self.encryption
+                .decrypt(local_private_material(key)?)
+                .map_err(|e| AppError::Internal(format!("Failed to decrypt private key: {}", e)))?,
+        );
         let private_key_str = std::str::from_utf8(&private_key)
             .map_err(|e| AppError::Internal(format!("Invalid UTF-8 in OpenPGP key: {}", e)))?;
 
@@ -2317,6 +2366,18 @@ created_at:{created_at}\n",
         .await?
         .ok_or_else(|| AppError::NotFound("Signing key not found".to_string()))?;
 
+        // A Vault Transit key is rotated in Vault's configuration (GitOps),
+        // never by Keeper: Keeper cannot mint its successor. The new Transit
+        // version is registered as a new key row instead.
+        if old_key.is_vault_transit() {
+            return Err(AppError::Conflict(
+                "This signing key is held by Vault Transit and is rotated in Vault, not by \
+                 Artifact Keeper; register the new Transit key version as a key with \
+                 provider vault_transit instead"
+                    .to_string(),
+            ));
+        }
+
         // A name-addressed key cannot be rotated to a renamed successor; see
         // the doc comment. Point the operator at revoke, which does work.
         if old_key.name == HEX_REGISTRY_KEY_NAME && old_key.repository_id.is_some() {
@@ -2349,6 +2410,116 @@ created_at:{created_at}\n",
 
         // Slow keygen OUTSIDE the transaction — no lock held across it.
         let material = self.generate_key_material(&req).await?;
+        self.commit_rotation(old_key_id, req, material, co_sign_problem, user_id)
+            .await
+    }
+
+    /// Register a Vault Transit key version as a signing key.
+    ///
+    /// Keeper never generates or holds the private half: it reads the public
+    /// key of the requested version (default: the latest) from
+    /// `GET /v1/<mount>/keys/<key>` and stores it on a new
+    /// `provider = 'vault_transit'` row pinned to that version, so
+    /// verification never needs Vault. One row per Transit key version: when
+    /// the repository (or the global scope) already has an active row for the
+    /// same `kms_uri` at an older version, the new row is its rotation
+    /// successor (`rotated_from`, signing configs repointed, old row retired),
+    /// the same transaction a local rotation runs. Registering a version that
+    /// is not newer than the active one is a 409.
+    pub async fn register_vault_transit_key(
+        &self,
+        req: RegisterVaultTransitKeyRequest,
+    ) -> Result<SigningKeyPublic> {
+        let key_name = parse_kms_uri(req.kms_uri.trim())?.to_string();
+        let kms_uri = format!("{KMS_URI_SCHEME}{key_name}");
+        let info = self.vault_backend()?.key_info(&key_name).await?;
+        let algorithm = info.keeper_algorithm()?;
+        let version = req.kms_key_version.unwrap_or(info.latest_version);
+        if version <= 0 {
+            return Err(AppError::Validation(
+                "kms_key_version must be a positive Transit key version".to_string(),
+            ));
+        }
+        let public_key_pem = info.public_keys.get(&version).cloned().ok_or_else(|| {
+            AppError::Validation(format!(
+                "Transit key {key_name} has no public key for version {version}"
+            ))
+        })?;
+        let public_der = RsaPublicKey::from_public_key_pem(&public_key_pem)
+            .and_then(|k| k.to_public_key_der())
+            .map_err(|e| {
+                AppError::ServiceUnavailable(format!(
+                    "Vault Transit returned an unreadable public key for {key_name} v{version}: {e}"
+                ))
+            })?;
+        let fingerprint = compute_fingerprint(public_der.as_ref());
+        let key_id = derive_key_id(&fingerprint);
+
+        let material = GeneratedKeyMaterial {
+            key_type: "rsa".to_string(),
+            public_key_pem,
+            private_key_enc: None,
+            fingerprint,
+            key_id,
+            provider: PROVIDER_VAULT_TRANSIT,
+            kms_uri: Some(kms_uri.clone()),
+            kms_key_version: Some(version),
+        };
+        let create = CreateKeyRequest {
+            repository_id: req.repository_id,
+            name: req.name,
+            key_type: "rsa".to_string(),
+            algorithm: algorithm.to_string(),
+            uid_name: None,
+            uid_email: None,
+            created_by: req.created_by,
+        };
+
+        let predecessor = sqlx::query_as::<_, SigningKey>(
+            r#"
+            SELECT * FROM signing_keys
+            WHERE provider = 'vault_transit' AND kms_uri = $1
+              AND repository_id IS NOT DISTINCT FROM $2 AND is_active = true
+            ORDER BY kms_key_version DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(&kms_uri)
+        .bind(create.repository_id)
+        .fetch_optional(&self.db)
+        .await?;
+
+        match predecessor {
+            None => self.store_new_key(create, material).await,
+            Some(old) if old.kms_key_version.unwrap_or(0) >= version => {
+                Err(AppError::Conflict(format!(
+                    "{kms_uri} version {} is already the active key {}; register a newer \
+                     Transit key version",
+                    old.kms_key_version.unwrap_or(0),
+                    old.id
+                )))
+            }
+            Some(old) => {
+                let co_sign_problem = self.co_sign_problem(&old);
+                self.commit_rotation(old.id, create, material, co_sign_problem, req.created_by)
+                    .await
+            }
+        }
+    }
+
+    /// The transactional half of a rotation: insert `material` as the active
+    /// successor of `old_key_id`, repoint every signing config bound to the old
+    /// key, retire the old key with its overlap window, and audit both. Shared
+    /// by [`Self::rotate_key`] (fresh local key material) and
+    /// [`Self::register_vault_transit_key`] (a new Transit key version).
+    async fn commit_rotation(
+        &self,
+        old_key_id: Uuid,
+        req: CreateKeyRequest,
+        material: GeneratedKeyMaterial,
+        co_sign_problem: Option<&'static str>,
+        user_id: Option<Uuid>,
+    ) -> Result<SigningKeyPublic> {
         let new_id = Uuid::new_v4();
         let now = Utc::now();
 
@@ -2451,6 +2622,9 @@ created_at:{created_at}\n",
             is_active: true,
             created_at: now,
             last_used_at: None,
+            provider: material.provider.to_string(),
+            kms_uri: material.kms_uri,
+            kms_key_version: material.kms_key_version,
         })
     }
 
@@ -2498,10 +2672,20 @@ created_at:{created_at}\n",
 
     /// Why `key` cannot sign OpenPGP metadata, or `None` if it can.
     fn legacy_key_problem(&self, key: &SigningKey) -> Option<LegacyKeyProblem> {
+        // A KMS-held key is never replaced by a local one: that would be the
+        // fallback to a local key that Vault signing exists to rule out.
+        if key.is_vault_transit() {
+            return None;
+        }
         if !key.supports_openpgp() {
             return Some(LegacyKeyProblem::NotOpenPgpKeyType(key.key_type.clone()));
         }
-        match self.encryption.decrypt(&key.private_key_enc) {
+        let Some(material) = key.private_key_enc.as_deref() else {
+            return Some(LegacyKeyProblem::Unreadable(
+                "no private key stored".to_string(),
+            ));
+        };
+        match self.encryption.decrypt(material) {
             Ok(plain) => classify_gpg_key_material(&Zeroizing::new(plain)),
             Err(e) => Some(LegacyKeyProblem::Unreadable(format!("cannot decrypt: {e}"))),
         }
@@ -2859,7 +3043,10 @@ mod signature_expiry_tests {
 mod tests {
     use super::*;
     use chrono::Utc;
+    use rsa::pkcs1v15::SigningKey as RsaSigningKey;
     use rsa::pkcs8::{DecodePublicKey, EncodePrivateKey, EncodePublicKey};
+    use rsa::signature::{SignatureEncoding, Signer};
+    use sha2::Sha512;
     use uuid::Uuid;
 
     /// The keyring a repository's metadata verifies against, built the way the
@@ -2906,7 +3093,7 @@ mod tests {
             fingerprint: Some(fingerprint),
             key_id: Some(key_id),
             public_key_pem: public_pem,
-            private_key_enc: private_enc,
+            private_key_enc: Some(private_enc),
             algorithm: "rsa2048".to_string(),
             uid_name: None,
             uid_email: None,
@@ -2916,6 +3103,9 @@ mod tests {
             created_by: None,
             rotated_from: None,
             last_used_at: None,
+            provider: crate::models::signing_key::PROVIDER_LOCAL.to_string(),
+            kms_uri: None,
+            kms_key_version: None,
         }
     }
 
@@ -2925,6 +3115,7 @@ mod tests {
             encryption: CredentialEncryption::from_passphrase(passphrase),
             signature_expiry_seconds: 0,
             rotation_overlap_seconds: DEFAULT_ROTATION_OVERLAP_SECONDS,
+            vault: None,
         };
         let req = CreateKeyRequest {
             repository_id: None,
@@ -2946,7 +3137,7 @@ mod tests {
             fingerprint: Some(fingerprint),
             key_id: Some(key_id),
             public_key_pem,
-            private_key_enc: service.encryption.encrypt(private_key_material.as_bytes()),
+            private_key_enc: Some(service.encryption.encrypt(private_key_material.as_bytes())),
             algorithm: req.algorithm,
             uid_name: req.uid_name,
             uid_email: req.uid_email,
@@ -2956,6 +3147,9 @@ mod tests {
             created_by: None,
             rotated_from: None,
             last_used_at: None,
+            provider: crate::models::signing_key::PROVIDER_LOCAL.to_string(),
+            kms_uri: None,
+            kms_key_version: None,
         }
     }
 
@@ -2972,6 +3166,7 @@ mod tests {
             encryption: CredentialEncryption::from_passphrase(passphrase),
             signature_expiry_seconds: 0,
             rotation_overlap_seconds: DEFAULT_ROTATION_OVERLAP_SECONDS,
+            vault: None,
         };
         let (public_key, _) = pgp::SignedPublicKey::from_string(&key.public_key_pem).unwrap();
         public_key.verify().unwrap();
@@ -3010,6 +3205,7 @@ mod tests {
             encryption: CredentialEncryption::from_passphrase(passphrase),
             signature_expiry_seconds: 0,
             rotation_overlap_seconds: DEFAULT_ROTATION_OVERLAP_SECONDS,
+            vault: None,
         };
 
         let repomd = b"<repomd><data type=\"primary\"></data></repomd>";
@@ -3057,7 +3253,9 @@ mod tests {
         let signing_key = generate_test_signing_key(passphrase);
 
         let encryption = CredentialEncryption::from_passphrase(passphrase);
-        let private_pem_bytes = encryption.decrypt(&signing_key.private_key_enc).unwrap();
+        let private_pem_bytes = encryption
+            .decrypt(signing_key.private_key_enc.as_deref().unwrap())
+            .unwrap();
         let private_pem = std::str::from_utf8(&private_pem_bytes).unwrap();
         let private_key = RsaPrivateKey::from_pkcs8_pem(private_pem).unwrap();
 
@@ -3079,7 +3277,9 @@ mod tests {
         let signing_key = generate_test_signing_key(passphrase);
 
         let encryption = CredentialEncryption::from_passphrase(passphrase);
-        let private_pem_bytes = encryption.decrypt(&signing_key.private_key_enc).unwrap();
+        let private_pem_bytes = encryption
+            .decrypt(signing_key.private_key_enc.as_deref().unwrap())
+            .unwrap();
         let private_pem = std::str::from_utf8(&private_pem_bytes).unwrap();
         let private_key = RsaPrivateKey::from_pkcs8_pem(private_pem).unwrap();
 
@@ -3100,7 +3300,9 @@ mod tests {
         let signing_key = generate_test_signing_key(passphrase);
 
         let encryption = CredentialEncryption::from_passphrase(passphrase);
-        let decrypted = encryption.decrypt(&signing_key.private_key_enc).unwrap();
+        let decrypted = encryption
+            .decrypt(signing_key.private_key_enc.as_deref().unwrap())
+            .unwrap();
         let decrypted_str = std::str::from_utf8(&decrypted).unwrap();
 
         assert!(decrypted_str.contains("BEGIN PRIVATE KEY"));
@@ -3112,7 +3314,7 @@ mod tests {
         let signing_key = generate_test_signing_key("correct-passphrase");
         let wrong_encryption = CredentialEncryption::from_passphrase("wrong-passphrase");
 
-        let result = wrong_encryption.decrypt(&signing_key.private_key_enc);
+        let result = wrong_encryption.decrypt(signing_key.private_key_enc.as_deref().unwrap());
         assert!(result.is_err());
     }
 
@@ -3535,7 +3737,9 @@ mod tests {
         let signing_key = generate_test_signing_key(passphrase);
 
         let encryption = CredentialEncryption::from_passphrase(passphrase);
-        let private_pem_bytes = encryption.decrypt(&signing_key.private_key_enc).unwrap();
+        let private_pem_bytes = encryption
+            .decrypt(signing_key.private_key_enc.as_deref().unwrap())
+            .unwrap();
         let private_pem = std::str::from_utf8(&private_pem_bytes).unwrap();
         let private_key = RsaPrivateKey::from_pkcs8_pem(private_pem).unwrap();
 
@@ -3557,7 +3761,9 @@ mod tests {
         let signing_key = generate_test_signing_key(passphrase);
 
         let encryption = CredentialEncryption::from_passphrase(passphrase);
-        let private_pem_bytes = encryption.decrypt(&signing_key.private_key_enc).unwrap();
+        let private_pem_bytes = encryption
+            .decrypt(signing_key.private_key_enc.as_deref().unwrap())
+            .unwrap();
         let private_pem = std::str::from_utf8(&private_pem_bytes).unwrap();
         let private_key = RsaPrivateKey::from_pkcs8_pem(private_pem).unwrap();
 
@@ -3579,7 +3785,9 @@ mod tests {
         let signing_key = generate_test_signing_key(passphrase);
 
         let encryption = CredentialEncryption::from_passphrase(passphrase);
-        let private_pem_bytes = encryption.decrypt(&signing_key.private_key_enc).unwrap();
+        let private_pem_bytes = encryption
+            .decrypt(signing_key.private_key_enc.as_deref().unwrap())
+            .unwrap();
         let private_pem = std::str::from_utf8(&private_pem_bytes).unwrap();
         let private_key = RsaPrivateKey::from_pkcs8_pem(private_pem).unwrap();
 
@@ -3602,7 +3810,9 @@ mod tests {
         let signing_key2 = generate_test_signing_key("key-2-verify");
 
         let encryption1 = CredentialEncryption::from_passphrase("key-1-verify");
-        let private_pem_bytes = encryption1.decrypt(&signing_key1.private_key_enc).unwrap();
+        let private_pem_bytes = encryption1
+            .decrypt(signing_key1.private_key_enc.as_deref().unwrap())
+            .unwrap();
         let private_pem = std::str::from_utf8(&private_pem_bytes).unwrap();
         let private_key = RsaPrivateKey::from_pkcs8_pem(private_pem).unwrap();
 
@@ -3629,7 +3839,9 @@ mod tests {
         let signing_key = generate_test_signing_key(passphrase);
 
         let encryption = CredentialEncryption::from_passphrase(passphrase);
-        let private_pem_bytes = encryption.decrypt(&signing_key.private_key_enc).unwrap();
+        let private_pem_bytes = encryption
+            .decrypt(signing_key.private_key_enc.as_deref().unwrap())
+            .unwrap();
         let private_pem = std::str::from_utf8(&private_pem_bytes).unwrap();
         let private_key = RsaPrivateKey::from_pkcs8_pem(private_pem).unwrap();
 
@@ -3702,7 +3914,7 @@ mod tests {
     #[test]
     fn test_private_key_not_stored_plaintext() {
         let key = generate_test_signing_key("not-plaintext");
-        let enc_bytes = &key.private_key_enc;
+        let enc_bytes = key.private_key_enc.as_deref().unwrap();
         // The encrypted bytes should NOT contain the PEM header
         let enc_str = String::from_utf8_lossy(enc_bytes);
         assert!(
@@ -3945,6 +4157,7 @@ mod tests {
             encryption: CredentialEncryption::from_passphrase(TEST_PASSPHRASE),
             signature_expiry_seconds: 0,
             rotation_overlap_seconds: DEFAULT_ROTATION_OVERLAP_SECONDS,
+            vault: None,
         }
     }
 
@@ -4832,7 +5045,10 @@ mod tests {
             .unwrap();
         assert_eq!(served.id, old.id, "an existing key must keep signing");
         assert_eq!(modulus_bits(&served), 2048);
-        let signature = service.sign_hex_registry(&served, b"payload").unwrap();
+        let signature = service
+            .sign_hex_registry(&served, b"payload")
+            .await
+            .unwrap();
         rsa::pkcs1v15::VerifyingKey::<Sha512>::new(
             RsaPublicKey::from_public_key_pem(&served.public_key_pem).unwrap(),
         )
@@ -4915,6 +5131,7 @@ mod tests {
             encryption: CredentialEncryption::from_passphrase(passphrase),
             signature_expiry_seconds: 0,
             rotation_overlap_seconds: DEFAULT_ROTATION_OVERLAP_SECONDS,
+            vault: None,
         }
     }
 
@@ -4950,6 +5167,9 @@ mod tests {
             created_by: None,
             rotated_from: None,
             last_used_at: None,
+            provider: crate::models::signing_key::PROVIDER_LOCAL.to_string(),
+            kms_uri: None,
+            kms_key_version: None,
         }
     }
 
@@ -5233,7 +5453,7 @@ mod tests {
         let passphrase = TEST_PASSPHRASE;
         let active = openpgp_key_of(passphrase, ED25519_ALGORITHM).await;
         let mut broken = openpgp_key_of(passphrase, ED25519_ALGORITHM).await;
-        broken.private_key_enc = vec![0u8; 8];
+        broken.private_key_enc = Some(vec![0u8; 8]);
         let service = offline_service(passphrase);
 
         let detached = service
@@ -6000,5 +6220,206 @@ mod tests {
         assert!(!attestation_hash_is_allowed(HashAlgorithm::SHA1));
         assert!(attestation_hash_is_allowed(HashAlgorithm::SHA2_256));
         assert!(attestation_hash_is_allowed(HashAlgorithm::SHA2_512));
+    }
+
+    // -----------------------------------------------------------------------
+    // Vault Transit keys, against a mock Vault and the DB.
+    // -----------------------------------------------------------------------
+
+    /// A mock Transit key `org-keeper-content` whose versions are the given
+    /// local RSA keys (so the mock can answer real signatures), and a backend
+    /// pointed at it.
+    async fn mock_transit(
+        versions: &[&RsaPrivateKey],
+    ) -> (
+        wiremock::MockServer,
+        std::sync::Arc<crate::services::signing_backend::VaultTransitBackend>,
+    ) {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let keys: serde_json::Map<String, serde_json::Value> = versions
+            .iter()
+            .enumerate()
+            .map(|(i, k)| {
+                let pem = RsaPublicKey::from(*k)
+                    .to_public_key_pem(rsa::pkcs8::LineEnding::LF)
+                    .unwrap();
+                (
+                    (i + 1).to_string(),
+                    serde_json::json!({ "public_key": pem }),
+                )
+            })
+            .collect();
+        Mock::given(method("GET"))
+            .and(path("/v1/transit/keys/org-keeper-content"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": { "type": "rsa-4096", "latest_version": versions.len(), "keys": keys }
+            })))
+            .mount(&server)
+            .await;
+        let backend = crate::services::signing_backend::VaultTransitBackend::new(
+            server.uri(),
+            "transit",
+            crate::services::signing_backend::VaultAuth::Token(Zeroizing::new("t".to_string())),
+            reqwest::Client::new(),
+        )
+        .unwrap();
+        (server, std::sync::Arc::new(backend))
+    }
+
+    #[tokio::test]
+    async fn vault_transit_keys_register_sign_rotate_by_version_and_fail_closed() {
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let Some(pool) = rotation_test_pool().await else {
+            eprintln!("skipping: DATABASE_URL not set");
+            return;
+        };
+        let v1 = RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).unwrap();
+        let v2 = RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).unwrap();
+        let (server, backend) = mock_transit(&[&v1, &v2]).await;
+        let service = rotation_test_service(pool.clone()).with_vault_transit(Some(backend));
+        let repo = seed_repo_of_format(&pool, "generic").await;
+
+        let registered = service
+            .register_vault_transit_key(RegisterVaultTransitKeyRequest {
+                repository_id: Some(repo),
+                name: "org-keeper-content".to_string(),
+                kms_uri: "hashivault://org-keeper-content".to_string(),
+                kms_key_version: Some(1),
+                created_by: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(registered.provider, "vault_transit");
+        assert_eq!(registered.kms_key_version, Some(1));
+        assert_eq!(registered.algorithm, "rsa4096");
+        let row = load_key(&pool, registered.id).await;
+        assert!(
+            row.private_key_enc.is_none(),
+            "no private material in the DB"
+        );
+        assert_eq!(
+            row.kms_uri.as_deref(),
+            Some("hashivault://org-keeper-content")
+        );
+        service
+            .update_signing_config(repo, Some(registered.id), false, true, false)
+            .await
+            .unwrap();
+
+        // Sign an artifact: the digest goes to Transit, pinned to v1.
+        let content = b"vault-artifact-bytes";
+        let expected = RsaSigningKey::<Sha256>::new(v1.clone())
+            .sign(content)
+            .to_bytes()
+            .to_vec();
+        Mock::given(method("POST"))
+            .and(path("/v1/transit/sign/org-keeper-content/sha2-256"))
+            .and(body_partial_json(serde_json::json!({
+                "input": base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD,
+                    Sha256::digest(content)
+                ),
+                "prehashed": true,
+                "signature_algorithm": "pkcs1v15",
+                "key_version": 1,
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": { "signature": format!(
+                    "vault:v1:{}",
+                    base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &expected)
+                ) }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let artifact_id = seed_artifact(&pool, repo).await;
+        let signed = service
+            .sign_artifact_content(repo, artifact_id, content, None)
+            .await
+            .unwrap()
+            .expect("a vault_transit key signs artifact content");
+        assert_eq!(signed.key_id, registered.id);
+        assert_eq!(
+            signed.signature_sha256,
+            hex::encode(Sha256::digest(&expected))
+        );
+        assert_eq!(
+            used_for_signing_count(&pool, registered.id, artifact_id).await,
+            1
+        );
+        crate::services::signing_backend::verify_rsa_pkcs1v15(
+            &row.public_key_pem,
+            content,
+            &expected,
+            RsaDigest::Sha256,
+        )
+        .unwrap();
+
+        // Keeper never rotates a Transit key.
+        let err = service.rotate_key(registered.id, None).await.unwrap_err();
+        assert!(matches!(err, AppError::Conflict(_)), "{err:?}");
+
+        // The same version again is refused; a newer one rotates to it.
+        let err = service
+            .register_vault_transit_key(RegisterVaultTransitKeyRequest {
+                repository_id: Some(repo),
+                name: "org-keeper-content".to_string(),
+                kms_uri: "hashivault://org-keeper-content".to_string(),
+                kms_key_version: Some(1),
+                created_by: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AppError::Conflict(_)), "{err:?}");
+        let next = service
+            .register_vault_transit_key(RegisterVaultTransitKeyRequest {
+                repository_id: Some(repo),
+                name: "org-keeper-content-v2".to_string(),
+                kms_uri: "hashivault://org-keeper-content".to_string(),
+                kms_key_version: None,
+                created_by: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(next.kms_key_version, Some(2));
+        let next_row = load_key(&pool, next.id).await;
+        assert_eq!(next_row.rotated_from, Some(registered.id));
+        assert!(!load_key(&pool, registered.id).await.is_active);
+        assert_eq!(active_key_ids(&pool, repo).await, vec![next.id]);
+        let config = service.get_signing_config(repo).await.unwrap().unwrap();
+        assert_eq!(
+            config.signing_key_id,
+            Some(next.id),
+            "the config follows the new version"
+        );
+
+        // Without Vault, a vault_transit key fails closed: 503, no marker.
+        let offline = rotation_test_service(pool.clone());
+        let other = seed_artifact(&pool, repo).await;
+        let Err(err) = offline
+            .sign_artifact_content(repo, other, content, None)
+            .await
+        else {
+            panic!("a vault_transit key must not sign without Vault");
+        };
+        assert!(matches!(err, AppError::ServiceUnavailable(_)), "{err:?}");
+        assert_eq!(used_for_signing_count(&pool, next.id, other).await, 0);
+        let err = offline
+            .register_vault_transit_key(RegisterVaultTransitKeyRequest {
+                repository_id: Some(repo),
+                name: "x".to_string(),
+                kms_uri: "hashivault://org-keeper-content".to_string(),
+                kms_key_version: None,
+                created_by: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AppError::ServiceUnavailable(_)), "{err:?}");
+
+        // The legacy-key scan never replaces a Vault key with a local one.
+        assert!(offline.legacy_key_problem(&next_row).is_none());
     }
 }

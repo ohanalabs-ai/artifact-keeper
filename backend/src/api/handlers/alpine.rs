@@ -826,7 +826,7 @@ fn resolve_apkindex_signature(
 ) -> Result<Option<Vec<u8>>, Response> {
     result.map_err(|e| {
         (
-            StatusCode::INTERNAL_SERVER_ERROR,
+            crate::api::handlers::signing::signing_failure_status(&e),
             crate::api::handlers::internal_err_message("Failed to sign APKINDEX", &e),
         )
             .into_response()

@@ -19,15 +19,17 @@ use crate::api::SharedState;
 use crate::error::{AppError, Result};
 use crate::models::repository::RepositoryFormat;
 use crate::models::signing_key::{
-    RepositorySigningConfig, SigningKeyPublic, SigningKeyTrustAttestation,
+    RepositorySigningConfig, SigningKeyPublic, SigningKeyTrustAttestation, PROVIDER_LOCAL,
+    PROVIDER_VAULT_TRANSIT,
 };
 use crate::services::audit_service::{
     audit_fire_and_forget, AuditAction, AuditEntry, ResourceType,
 };
 use crate::services::repository_service::RepositoryService;
 use crate::services::signing_service::{
-    normalize_key_type, validate_key_spec, CreateKeyRequest, SigningKeyTrustChallenge,
-    SigningService, VerifyTrustAttestationRequest, HEX_REGISTRY_KEY_NAME, SIGNING_KEY_NOT_FOUND,
+    normalize_key_type, validate_key_spec, CreateKeyRequest, RegisterVaultTransitKeyRequest,
+    SigningKeyTrustChallenge, SigningService, VerifyTrustAttestationRequest, HEX_REGISTRY_KEY_NAME,
+    SIGNING_KEY_NOT_FOUND,
 };
 
 /// Create signing key management routes.
@@ -87,6 +89,18 @@ pub struct CreateKeyPayload {
     pub algorithm: Option<String>,
     pub uid_name: Option<String>,
     pub uid_email: Option<String>,
+    /// Where the private key is held: `local` (default; Keeper generates the
+    /// key and stores it encrypted) or `vault_transit` (an existing HashiCorp
+    /// Vault Transit key; Keeper stores only its public key and signs through
+    /// Vault). A `vault_transit` key is `key_type=rsa`, its algorithm comes
+    /// from the Transit key type, and `uid_*` are ignored.
+    pub provider: Option<String>,
+    /// `hashivault://<transit key name>`, required with `provider=vault_transit`.
+    pub kms_uri: Option<String>,
+    /// The Transit key version to pin (default: the key's latest). Each
+    /// version is its own Keeper key; registering a newer version of an active
+    /// key rotates to it.
+    pub kms_key_version: Option<i32>,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -212,6 +226,25 @@ async fn create_key(
 ) -> Result<Json<SigningKeyPublic>> {
     require_signing_admin(&auth)?;
 
+    if payload.provider.as_deref().map(str::trim) == Some(PROVIDER_VAULT_TRANSIT) {
+        return register_vault_transit_key(&state, &auth, payload).await;
+    }
+    if let Some(provider) = payload
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| *p != PROVIDER_LOCAL)
+    {
+        return Err(AppError::Validation(format!(
+            "Unsupported provider: {provider}. Use local or vault_transit."
+        )));
+    }
+    if payload.kms_uri.is_some() || payload.kms_key_version.is_some() {
+        return Err(AppError::Validation(
+            "kms_uri and kms_key_version need provider=vault_transit".to_string(),
+        ));
+    }
+
     // Normalize the key family / algorithm pair before handing off to the
     // signing service. Clients commonly send the algorithm variant
     // ("rsa2048"/"rsa4096") as the key_type; without normalization that value
@@ -253,6 +286,55 @@ async fn create_key(
         })
         .await?;
     Ok(Json(key))
+}
+
+/// `create_key` for `provider=vault_transit`: register an
+/// existing Transit key version. Same repository checks as a local key; the
+/// key is always `rsa`, so an OpenPGP-signed repository refuses it.
+async fn register_vault_transit_key(
+    state: &SharedState,
+    auth: &AuthExtension,
+    payload: CreateKeyPayload,
+) -> Result<Json<SigningKeyPublic>> {
+    if let Some(key_type) = payload.key_type.as_deref() {
+        if normalize_key_type(key_type).map_err(AppError::Validation)? != "rsa" {
+            return Err(AppError::Validation(
+                "A vault_transit key is key_type=rsa (Transit signs RSA PKCS#1 v1.5)".to_string(),
+            ));
+        }
+    }
+    let kms_uri = payload.kms_uri.ok_or_else(|| {
+        AppError::Validation(
+            "provider=vault_transit needs kms_uri (hashivault://<key>)".to_string(),
+        )
+    })?;
+    if let Some(repo_id) = payload.repository_id {
+        let repo = RepositoryService::new(state.db.clone())
+            .get_by_id(repo_id)
+            .await?;
+        validate_key_type_for_repo_format(&repo.format, "rsa").map_err(AppError::Validation)?;
+    }
+    let key = signing_service(state)
+        .register_vault_transit_key(RegisterVaultTransitKeyRequest {
+            repository_id: payload.repository_id,
+            name: payload.name,
+            kms_uri,
+            kms_key_version: payload.kms_key_version,
+            created_by: Some(auth.user_id),
+        })
+        .await?;
+    Ok(Json(key))
+}
+
+/// The status of a failed signing call: 503 when the signer is unavailable
+/// (Vault Transit unconfigured, unreachable or refusing), so a
+/// client retries instead of caching a server error; 500 otherwise.
+pub(crate) fn signing_failure_status(e: &AppError) -> axum::http::StatusCode {
+    use axum::http::StatusCode;
+    match e {
+        AppError::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    }
 }
 
 /// Resolve the `(key_type, algorithm)` pair from the optional payload fields.
@@ -1583,6 +1665,9 @@ mod tests {
             is_active: true,
             created_at: now,
             last_used_at: None,
+            provider: "local".to_string(),
+            kms_uri: None,
+            kms_key_version: None,
         };
         let resp = SigningConfigResponse {
             repository_id: repo_id,
@@ -1720,6 +1805,9 @@ mod tests {
             algorithm: Some("rsa2048".to_string()),
             uid_name: None,
             uid_email: None,
+            provider: None,
+            kms_uri: None,
+            kms_key_version: None,
         };
         let err = create_key(State(state), Extension(admin_jwt()), Json(payload))
             .await
@@ -1751,6 +1839,9 @@ mod tests {
             algorithm: Some("rsa2048".to_string()),
             uid_name: None,
             uid_email: None,
+            provider: None,
+            kms_uri: None,
+            kms_key_version: None,
         };
         let res = create_key(State(state), Extension(admin), Json(payload)).await;
         assert!(
@@ -1792,6 +1883,9 @@ mod tests {
             algorithm: Some("rsa2048".to_string()),
             uid_name: None,
             uid_email: None,
+            provider: None,
+            kms_uri: None,
+            kms_key_version: None,
         };
         let res = create_key(State(state), Extension(admin), Json(payload)).await;
         assert!(
@@ -1938,6 +2032,9 @@ mod tests {
             algorithm: Some("rsa2048".to_string()),
             uid_name: None,
             uid_email: None,
+            provider: None,
+            kms_uri: None,
+            kms_key_version: None,
         };
         let created = create_key(
             State(state.clone()),

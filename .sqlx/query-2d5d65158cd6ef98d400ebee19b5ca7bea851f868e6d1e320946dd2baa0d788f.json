@@ -189,6 +189,39 @@
             "name": "last_used_at"
           }
         }
+      },
+      {
+        "ordinal": 17,
+        "name": "provider",
+        "type_info": "Varchar",
+        "origin": {
+          "Table": {
+            "table": "signing_keys",
+            "name": "provider"
+          }
+        }
+      },
+      {
+        "ordinal": 18,
+        "name": "kms_uri",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "signing_keys",
+            "name": "kms_uri"
+          }
+        }
+      },
+      {
+        "ordinal": 19,
+        "name": "kms_key_version",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "signing_keys",
+            "name": "kms_key_version"
+          }
+        }
       }
     ],
     "parameters": {
@@ -204,7 +237,7 @@
       true,
       true,
       false,
-      false,
+      true,
       false,
       true,
       true,
@@ -212,6 +245,9 @@
       false,
       false,
       true,
+      true,
+      true,
+      false,
       true,
       true
     ]
