@@ -24,6 +24,7 @@ pub mod bundle;
 pub mod cache_classifier;
 pub mod cache_invalidation;
 pub mod ci_oidc_service;
+pub mod ci_signature;
 pub mod cluster_lock;
 pub mod cluster_work;
 pub mod component_dedup;

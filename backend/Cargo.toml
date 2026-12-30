@@ -205,6 +205,11 @@ totp-rs = { version = "5", features = ["qr", "gen_secret"] }
 # operator-provisioned trusted public key before a plugin is installed.
 ed25519-dalek = "2"
 
+# ECDSA P-256 verification of cosign image signatures
+# (services/ci_signature). Already in Cargo.lock at 0.13.2 through openidconnect,
+# pgp and the XML-DSig stack; this only makes it a direct dependency.
+p256 = { version = "0.13", features = ["ecdsa", "pem"] }
+
 # Search engine
 opensearch = { workspace = true }
 
