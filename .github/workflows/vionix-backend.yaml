@@ -1,0 +1,79 @@
+# Vionix CI/CD of this fork (ohanalabs-ai/github-platform devsecops-docker). Thin caller, no logic here.
+# Builds the backend image (docker-compose.vionix.yaml service `backend`, docker/Dockerfile.backend) and publishes:
+#   PR       → ghcr.io/ohanalabs-ai/artifact-keeper/backend/pr/<N>:<sha>
+#   develop  → ghcr.io/ohanalabs-ai/artifact-keeper/backend:develop-<sha7> and :<sha>
+#   tag v*   → ghcr.io/ohanalabs-ai/artifact-keeper/backend:<tag>
+# then, on develop and tags, signs + attests the digest with the ohanalabs-ai Vault Transit key that our
+# admission trusts (docker-scan-attest; role gha-ohanalabs-ai-image-signer, key ohanalabs-ai-ci-images).
+#
+# develop is this fork's product branch (upstream release tag + our changes); main mirrors upstream and
+# runs nothing. Upstream's own workflows were removed: Vionix is the only CI/CD here.
+#
+# Build size: one release rustc peaks at ~14.6 GB, so the build gets a 20 GiB swapfile, the 16 GB
+# ubuntu-24.04 runner and 120 minutes (upstream measured 26-41 min). amd64 only: the clusters that run it are
+# x86_64 only.
+name: 🦀 backend
+run-name: 🦀 Keeper backend image for ${{ github.event_name == 'pull_request' && format('PR {0}', github.event.pull_request.number) || github.ref_name }} @ ${{ github.sha }}
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, closed]
+    branches: [develop]
+    paths:
+      - "backend/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "docker/Dockerfile.backend"
+      - "docker-compose.vionix.yaml"
+      - ".github/workflows/vionix-backend.yaml"
+  push:
+    branches: [develop]
+    tags: ["v*"]
+  workflow_dispatch:
+
+concurrency:
+  group: vionix-backend-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action != 'closed' }}
+
+jobs:
+  docker:
+    name: 🦀 backend
+    uses: ohanalabs-ai/github-platform/.github/workflows/docker-multiarch-cicd.yaml@185153a2b2a9b8d24ef01718037036162a929a96 # main
+    permissions:
+      contents: write           # releases on tags
+      packages: write           # push to ghcr.io; pr-delete removes the PR preview package
+      id-token: write           # OIDC for attestations + build identity
+      attestations: write       # build provenance (public repo → GitHub attestations)
+      artifact-metadata: write  # SBOM / image info — omit it and the run fails with zero jobs
+      pull-requests: write      # preview-image comment on the PR
+    with:
+      registry: ghcr.io
+      platforms: linux/amd64
+      github-actions-runner: ubuntu-24.04
+      docker-compose-file-name: docker-compose.vionix.yaml
+      docker-compose-target-service: backend
+      docker-compose-context: .
+      image-name-suffix: backend
+      free-disk-space: true
+      swap-size-gib: 20
+      github-job-timeout-minutes: 120
+
+  # 🔏 Deploy stamp: scan + sign + attest the develop/tag digest with the ohanalabs-ai Transit key.
+  scan-attest:
+    name: 🔏 backend deploy stamp
+    needs: docker
+    if: github.event_name != 'pull_request'
+    uses: ohanalabs-ai/github-platform/.github/workflows/docker-scan-attest.yaml@185153a2b2a9b8d24ef01718037036162a929a96 # main
+    permissions:
+      contents: read
+      packages: write           # push the signature / attestations next to the image
+      id-token: write           # GitHub OIDC → Tailscale federated identity + Vault (no secret)
+      attestations: read        # classify the build's public GitHub attestation in the summary
+      pull-requests: write      # required by the nested scan reusable
+    with:
+      image: ${{ needs.docker.outputs.image_ref }}
+      build-identity: ${{ needs.docker.outputs.build_identity }}
+      builder-id: ${{ needs.docker.outputs.builder_id }}
+      tailscale-oauth-client-id: ${{ vars.TS_FEDERATED_CLIENT_ID }}
+      tailscale-audience: ${{ vars.TS_FEDERATED_AUDIENCE }}

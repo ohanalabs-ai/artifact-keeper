@@ -1,0 +1,14 @@
+# Vionix CI build definition for this fork (ohanalabs-ai/github-platform docker-multiarch-cicd.yaml bakes it).
+# Only the services Vionix builds and signs; local development keeps docker-compose.yml.
+# Build arguments mirror upstream's docker-publish.yml backend build: 4 cargo jobs (the hosted runner's cores),
+# jemalloc, and the commit as GIT_SHA (the runner exports GITHUB_SHA; bake interpolates it).
+services:
+  backend:
+    image: artifact-keeper-backend
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.backend
+      args:
+        GIT_SHA: ${GITHUB_SHA:-unknown}
+        CARGO_BUILD_JOBS: "4"
+        CARGO_FEATURES: jemalloc
