@@ -39,7 +39,7 @@ concurrency:
 jobs:
   docker:
     name: 🦀 backend
-    uses: ohanalabs-ai/github-platform/.github/workflows/docker-multiarch-cicd.yaml@9fe9cb16374d46e6d107ebac83cf75b33f3f8b0f # github-platform PR 100 (stacked on PR 99: build swap + digest fix): repin to main once both merge
+    uses: ohanalabs-ai/github-platform/.github/workflows/docker-multiarch-cicd.yaml@185153a2b2a9b8d24ef01718037036162a929a96 # main
     permissions:
       contents: write           # releases on tags
       packages: write           # push to ghcr.io; pr-delete removes the PR preview package
@@ -64,7 +64,7 @@ jobs:
     name: 🔏 backend deploy stamp
     needs: docker
     if: github.event_name != 'pull_request'
-    uses: ohanalabs-ai/github-platform/.github/workflows/docker-scan-attest.yaml@9fe9cb16374d46e6d107ebac83cf75b33f3f8b0f # github-platform PR 100 (stacked on PR 99: build swap + digest fix): repin to main once both merge
+    uses: ohanalabs-ai/github-platform/.github/workflows/docker-scan-attest.yaml@185153a2b2a9b8d24ef01718037036162a929a96 # main
     permissions:
       contents: read
       packages: write           # push the signature / attestations next to the image
